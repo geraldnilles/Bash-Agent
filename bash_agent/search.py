@@ -226,6 +226,17 @@ def main():
 
         debug_print(f"Files needing re-embedding: {len(needs_embedding)}", file=sys.stderr)
 
+        # Visible progress on stderr (stdout carries results only). Announce
+        # the plan up front, then log one line per file as it is embedded so
+        # long indexing runs show live progress instead of appearing hung.
+        if needs_embedding:
+            print(
+                f"Embedding {len(needs_embedding)} new/changed file(s)...",
+                file=sys.stderr,
+                flush=True,
+            )
+        embedded_count = 0
+
         # Fetch embeddings for files that need it (batched)
         for batch_start in range(0, len(needs_embedding), BATCH_SIZE):
             batch_end = min(batch_start + BATCH_SIZE, len(needs_embedding))
@@ -265,10 +276,21 @@ def main():
                 full_path = os.path.join(root_dir, file_path)
                 file_hash = get_file_hash(full_path)
                 db[file_path] = {"hash": file_hash, "embedding": embedding}
+                embedded_count += 1
+                print(
+                    f"  [{embedded_count}/{len(needs_embedding)}] {file_path}",
+                    file=sys.stderr,
+                    flush=True,
+                )
 
         # Save updated database
         if needs_embedding:
             save_embeddings_db(db)
+            print(
+                f"Done: embedded {embedded_count} file(s).",
+                file=sys.stderr,
+                flush=True,
+            )
             debug_print(f"Saved embeddings database to {EMBEDDINGS_DB}", file=sys.stderr)
 
         # Get query embedding (SearchQuery prompt for best query/document separation)

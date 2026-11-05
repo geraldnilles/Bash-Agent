@@ -371,6 +371,13 @@ remote re-ranking.
 **Entry point:** `search.main()` — parses args, orchestrates indexing + query.
 One `LocalEmbedder` is created per run (model loads once).
 
+**Indexing progress:** when new/changed files must be embedded, `main()` prints
+progress to **stderr** (stdout stays reserved for results so piping is safe):
+a `Embedding N new/changed file(s)...` header, a `  [i/N] <path>` line per file
+(flushed so it appears live), and a `Done: embedded N file(s).` trailer. An
+up-to-date rerun emits nothing. The pre-existing per-batch/found-files messages
+remain gated behind `--debug`.
+
 **Key functions:**
 - `load_embeddings_db()` / `save_embeddings_db()` — JSON persistence
 - `get_all_files(root_dir)` — walks directory tree, applies exclusion rules
