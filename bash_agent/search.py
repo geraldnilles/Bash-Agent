@@ -125,13 +125,20 @@ def get_file_content(file_path, root_dir, max_chars=MAX_INDEX_CHARS):
         return None
 
 
-def fetch_embedding(embedder, texts, prompt_name=None):
+def fetch_embedding(embedder, texts, prompt_name=None, titles=None):
     """Embed *texts* locally, returning a list of float vectors.
 
-    *embedder* is a :class:`bash_agent.embeddings.LocalEmbedder`. Documents are
-    embedded with ``prompt_name="Document"`` and queries with
-    ``prompt_name="SearchQuery"`` (call sites pass this explicitly).
+    *embedder* is a :class:`bash_agent.embeddings.LocalEmbedder`. Queries are
+    embedded with ``prompt_name="SearchQuery"``.
+
+    Documents take a different path: EmbeddingGemma expects corpus items as
+    ``title: {title} | text: {content}``, so ``titles`` (typically file paths)
+    are routed through :meth:`LocalEmbedder.embed_documents`, which formats
+    that prefix itself. Passing ``prompt_name="Document"`` for documents would
+    only inject the hardcoded ``title: none`` prefix, discarding the title.
     """
+    if titles is not None:
+        return embedder.embed_documents(texts, titles=titles)
     return embedder.embed(texts, prompt_name=prompt_name)
 
 
@@ -256,7 +263,11 @@ def main():
                 continue
 
             try:
-                vecs = fetch_embedding(embedder, batch_contents, prompt_name="Document")
+                # Corpus documents carry their file path as the title so the
+                # embedding includes ``title: <path> | text: <content>``.
+                vecs = fetch_embedding(
+                    embedder, batch_contents, titles=batch_file_paths
+                )
             except embeddings.ModelNotInstalledError as exc:
                 # Fatal: the backend/model is unusable. Do not pretend the
                 # index is complete; persist whatever did succeed and abort.

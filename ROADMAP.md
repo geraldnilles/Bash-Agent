@@ -25,7 +25,8 @@ A scratchpad of planned features and ideas for Bash Agent. Items are roughly ord
   OpenRouter. Embeddings are computed locally with `google/embeddinggemma-2`
   through the Rust `egemma2` runtime, on the **CPU in FP32 with at most 4
   threads** (`--threads 4 --small-threads 4` + `RAYON_NUM_THREADS=4`). Documents
-  are indexed with the `Document` prompt and queries use `SearchQuery`.
+  are indexed as `title: {title} | text: {content}` (file path as the title,
+  per the model card) and queries use the `SearchQuery` prompt.
   Ranking is cosine-only (the remote LLM re-ranker was removed). Weights
   (~1.5 GB) are fetched once via `bagent-download-model` (or `./install.sh`)
   into a shared per-user dir (`~/.local/share/bash-agent/models/embeddinggemma-2`,

@@ -183,8 +183,93 @@ def test_embed_single_string_wraps(clean_env, model_dir_env, fake_egemma2):
     emb.close()
 
 
+
 # --------------------------------------------------------------------------- #
-# 8. install_models.download short-circuits when model present
+# 8. Document formatting: `title: {title} | text: {content}` (model card)
+# --------------------------------------------------------------------------- #
+def test_format_document_with_and_without_title():
+    assert embeddings.format_document("body", "pkg/mod.py") == (
+        "title: pkg/mod.py | text: body"
+    )
+    # No title -> the model card's documented placeholder.
+    assert embeddings.format_document("body") == "title: none | text: body"
+    assert embeddings.format_document("body", "") == "title: none | text: body"
+    assert embeddings.format_document("body", "   ") == "title: none | text: body"
+
+
+def test_format_document_collapses_title_whitespace():
+    # A newline in the title must not break the `title: ... | text: ...` frame.
+    assert embeddings.format_document("body", "a\nb\t c") == (
+        "title: a b c | text: body"
+    )
+
+
+def test_embed_documents_includes_title_prefix(
+    clean_env, model_dir_env, fake_egemma2
+):
+    emb = embeddings.LocalEmbedder()
+    emb.embed_documents(["alpha", "beta"], titles=["one.py", "two.py"])
+    inst = FakeEgemma2.instances[0]
+    texts, prompt_name = inst.embed_calls[0]
+    assert texts == [
+        "title: one.py | text: alpha",
+        "title: two.py | text: beta",
+    ]
+    # The prefix is ours; passing prompt_name="Document" would add a SECOND
+    # hardcoded `title: none | text: ` prefix and bury the real title.
+    assert prompt_name is None
+    emb.close()
+
+
+def test_embed_documents_without_titles_matches_document_prompt(
+    clean_env, model_dir_env, fake_egemma2
+):
+    emb = embeddings.LocalEmbedder()
+    emb.embed_documents(["alpha"])
+    inst = FakeEgemma2.instances[0]
+    texts, _ = inst.embed_calls[0]
+    # Escaping reproduces the stock `Document` prompt exactly.
+    assert texts == ["title: none | text: alpha"]
+    emb.close()
+
+
+def test_embed_documents_scalar_title_broadcasts(
+    clean_env, model_dir_env, fake_egemma2
+):
+    emb = embeddings.LocalEmbedder()
+    emb.embed_documents(["a", "b"], titles="same.txt")
+    inst = FakeEgemma2.instances[0]
+    texts, _ = inst.embed_calls[0]
+    assert texts == [
+        "title: same.txt | text: a",
+        "title: same.txt | text: b",
+    ]
+    emb.close()
+
+
+def test_embed_documents_length_mismatch_raises(
+    clean_env, model_dir_env, fake_egemma2
+):
+    emb = embeddings.LocalEmbedder()
+    with pytest.raises(ValueError, match="titles must match texts"):
+        emb.embed_documents(["a", "b"], titles=["only-one"])
+    emb.close()
+
+
+# --------------------------------------------------------------------------- #
+# 9. The format change invalidates pre-existing cached vectors
+# --------------------------------------------------------------------------- #
+def test_model_id_encodes_format_version():
+    # `search` compares the stored `_model` string against this id to decide
+    # whether to re-embed. Pre-title vectors were stored under the bare repo
+    # id, so the format version MUST be part of the string or stale vectors
+    # (embedded without titles) would be silently mixed with new ones.
+    assert "google/embeddinggemma-2" in embeddings.EMBEDDING_MODEL_ID
+    assert embeddings.EMBEDDING_MODEL_ID != "google/embeddinggemma-2"
+    assert "fmt2" in embeddings.EMBEDDING_MODEL_ID
+
+# --------------------------------------------------------------------------- #
+# 10. install_models.download short-circuits when model present
 # --------------------------------------------------------------------------- #
 def test_download_short_circuits_when_present(tmp_path, monkeypatch):
     d = make_fake_model_dir(tmp_path / "m")

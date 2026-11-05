@@ -359,9 +359,16 @@ remote re-ranking.
 1. Embeddings are cached in `.bash_agent_tmp/embeddings.json` keyed by file path
    (the `_model` key records the backend id; a change invalidates the cache)
 2. File hashes detect changes — only changed/new files are re-embedded
-3. Documents are embedded with the `Document` prompt and the query with the
-   `SearchQuery` prompt (EmbeddingGemma is trained with distinct prompts, which
-   materially improves ranking)
+3. Documents are embedded as `title: {title} | text: {content}` (the file path
+   is the title) and the query with the `SearchQuery` prompt. EmbeddingGemma is
+   trained with distinct prompts, which materially improves ranking. Note the
+   `Document` prompt in the model config expands to a *hardcoded*
+   `title: none | text: `, so it is NOT used for corpus items — the prefix is
+   built by `embeddings.format_document()` instead and `prompt_name` is omitted
+   (using both would double the prefix and bury the real title)
+   - `EMBEDDING_MODEL_ID` carries a format version (`...-2#fmt2`), so a cache
+     written before titles existed is invalidated exactly once and never mixed
+     with title-aware vectors
 4. On query: embed the query, compute cosine similarity against every stored
    document vector, sort descending, return top N. Ranking is **cosine-only**.
 5. Files excluded by `.gitignore` patterns and common binary directories
@@ -383,7 +390,9 @@ remain gated behind `--debug`.
 - `get_all_files(root_dir)` — walks directory tree, applies exclusion rules
 - `get_file_hash(path)` — MD5 hash for change detection
 - `get_file_content(file_path, root_dir, max_chars)` — reads file content (truncated)
-- `fetch_embedding(embedder, texts, prompt_name)` — thin wrapper over `embedder.embed`
+- `fetch_embedding(embedder, texts, prompt_name, titles=None)` — wrapper over
+  `embedder.embed`; when `titles` is given (documents) it delegates to
+  `embed_documents()` so the `title: ... | text: ...` prefix is applied
 - `cosine_similarity(a, b)` — numpy dot product of normalized vectors
 
 **Local backend (`bash_agent/embeddings.py`):**
@@ -396,8 +405,14 @@ remain gated behind `--debug`.
   `--tf32`/`--bf16`, which are CUDA-only knobs).
 - `get_embedder(**kwargs)` returns a cached singleton; `reset_embedder()` closes
   and clears it (used by tests).
-- `embed_documents(texts)` → `Document` prompt; `embed_query(text)` →
-  `SearchQuery` prompt.
+- `embed_documents(texts, titles=None)` → formats each input as
+  `title: {title} | text: {content}` via `format_document()` (empty/absent
+  title → `title: none`, which is byte-identical to the stock `Document`
+  prompt) and embeds with **no** `prompt_name` to avoid a double prefix;
+  `embed_query(text)` → `SearchQuery` prompt.
+- `format_document(content, title=None)` — builds the document prefix and
+  collapses whitespace runs in the title so a multi-line path cannot break the
+  `title: ... | text: ...` framing.
 - `model_dir()` precedence: `BASH_AGENT_MODEL_DIR` > `EGEMMA2_MODEL_DIR` >
   `default_model_dir()` (`$XDG_DATA_HOME/bash-agent/models/embeddinggemma-2`,
   i.e. `~/.local/share/bash-agent/models/embeddinggemma-2` by default).

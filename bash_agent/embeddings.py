@@ -26,15 +26,31 @@ from typing import Iterable, List, Optional, Sequence, Union
 # --- Identifiers / constants ------------------------------------------------
 
 MODEL_REPO = "google/embeddinggemma-2"
+#: Bumped whenever the *text fed to the model* changes shape (not just the
+#: weights), so cached vectors cannot be silently mixed across formats.
+#: v2 = documents embedded as ``title: {title} | text: {content}``.
+EMBEDDING_FORMAT_VERSION = 2
 #: Model id recorded in the on-disk embeddings DB so a backend/model change
-#: invalidates previously stored vectors.
-EMBEDDING_MODEL_ID = "google/embeddinggemma-2"
+#: invalidates previously stored vectors. The format version is part of the
+#: id: vectors indexed before titles existed are incompatible, and comparing
+#: this string is what makes `search` re-embed them exactly once.
+EMBEDDING_MODEL_ID = f"google/embeddinggemma-2#fmt{EMBEDDING_FORMAT_VERSION}"
 #: Directory name used inside the shared models root.
 MODEL_DIRNAME = "embeddinggemma-2"
 #: Hard cap on worker threads (see module docstring).
 DEFAULT_THREADS = 4
 #: Files that must be present for a directory to count as a usable model.
 _REQUIRED_FILES = ("config.json", "model.safetensors")
+
+#: EmbeddingGemma's document format. The model card
+#: (https://huggingface.co/google/embeddinggemma-2) specifies that corpus items
+#: are embedded as ``title: {title} | text: {content}`` (use ``title: none``
+#: when no title exists). The sentence-transformers ``Document`` prompt in the
+#: model config only ever expands to the hardcoded ``title: none | text: ``,
+#: so a real title has to be formatted into the input by hand.
+DOCUMENT_TEMPLATE = "title: {title} | text: {content}"
+#: Placeholder used when a document has no title of its own.
+NO_TITLE = "none"
 
 
 class ModelNotInstalledError(RuntimeError):
@@ -132,6 +148,20 @@ def _resolve_auto_download(explicit: bool) -> bool:
             )
         return True
     return explicit
+
+
+# --- Document formatting ----------------------------------------------------
+
+def format_document(content: str, title: Optional[str] = None) -> str:
+    """Format *content* as an EmbeddingGemma document input.
+
+    Returns ``title: {title} | text: {content}`` per the model card, falling
+    back to ``title: none`` when *title* is empty. Newlines (and other
+    whitespace runs) inside the title are collapsed to single spaces so a
+    multi-line title cannot break the ``title: ... | text: ...`` framing.
+    """
+    clean_title = " ".join(str(title or "").split()) or NO_TITLE
+    return DOCUMENT_TEMPLATE.format(title=clean_title, content=content)
 
 
 # --- Embedder ---------------------------------------------------------------
@@ -234,9 +264,47 @@ class LocalEmbedder:
         vectors = self.model.embed(batch, prompt_name=prompt_name)
         return [list(map(float, vec)) for vec in vectors]
 
-    def embed_documents(self, texts: Union[str, Sequence[str]]) -> List[List[float]]:
-        """Embed documents using the ``Document`` prompt (index-time)."""
-        return self.embed(texts, prompt_name="Document")
+    def embed_documents(
+        self,
+        texts: Union[str, Sequence[str]],
+        titles: Optional[Union[str, Sequence[str]]] = None,
+    ) -> List[List[float]]:
+        """Embed corpus documents (index-time) using the ``Document`` format.
+
+        Each input is formatted as ``title: {title} | text: {content}`` and
+        embedded *without* a ``prompt_name``: the ``Document`` prompt in the
+        model config is a hardcoded ``title: none | text: `` prefix, so passing
+        it here as well would yield ``title: none | text: title: X | text: ...``
+        (a double prefix that all but discards the title). Formatting the
+        prefix ourselves is what the model card prescribes for titled
+        documents.
+
+        ``titles`` may be a single string (broadcast to every text) or a
+        sequence matching ``texts``. Missing/empty titles become ``none``,
+        which reproduces the stock ``Document`` prompt exactly.
+        """
+        if isinstance(texts, str):
+            contents = [texts]
+        else:
+            contents = list(texts)
+
+        if titles is None:
+            title_list: List[Optional[str]] = [None] * len(contents)
+        elif isinstance(titles, str):
+            title_list = [titles] * len(contents)
+        else:
+            title_list = list(titles)
+            if len(title_list) != len(contents):
+                raise ValueError(
+                    "titles must match texts in length "
+                    f"(got {len(title_list)} titles for {len(contents)} texts)"
+                )
+
+        documents = [
+            format_document(content, title)
+            for content, title in zip(contents, title_list)
+        ]
+        return self.embed(documents, prompt_name=None)
 
     def embed_query(self, text: str) -> List[float]:
         """Embed a single query using the ``SearchQuery`` prompt."""

@@ -268,9 +268,12 @@ are made at query time.
   CUDA-only knobs).
 - **Capped at 4 cores:** `--threads 4 --small-threads 4` plus
   `RAYON_NUM_THREADS=4`, so indexing never oversubscribes the machine.
-- **Separate query/document prompts:** documents are indexed with the
-  `Document` prompt and queries use `SearchQuery`, which meaningfully improves
-  ranking quality.
+- **Separate query/document prompts:** queries use the `SearchQuery` prompt,
+  and documents are indexed as `title: {title} | text: {content}` with the file
+  path as the title — the format the
+  [model card](https://huggingface.co/google/embeddinggemma-2) prescribes.
+  (The stock `Document` prompt only ever expands to `title: none`, so it is
+  formatted by hand rather than passed as a prompt name.)
 - **Weights downloaded once:** to
   `~/.local/share/bash-agent/models/embeddinggemma-2` (XDG-aware) and shared
   across every project. Fetch them with `bagent-download-model` (run by
