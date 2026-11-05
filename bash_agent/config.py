@@ -119,9 +119,10 @@ MODEL_PROVIDERS = {
     "deepseek/deepseek-v4-flash-0731": ["fireworks","deepseek"],
     "deepseek/deepseek-v4-flash-vision-exp": ["fireworks"],
     "deepseek/deepseek-v4.1-flash": ["deepseek","fireworks","novita"],
-    "deepseek/deepseek-v4.1-flash-1017": ["deepseek","fireworks","novita"],
+    "deepseek/deepseek-v4.1-flash-1017": ["deepseek"],
     "xiaomi/mimo-v2.5-pro": ["novita","xiaomi"],
     "xiaomi/mimo-v2.5": ["deepinfra","novita","xiaomi" ],
+    "xiaomi/mimo-v2.6-flash": ["cohere","xiaomi"],
     "moonshotai/kimi-k3": ["inference-net"],
 }
 
