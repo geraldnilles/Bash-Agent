@@ -21,6 +21,23 @@ A scratchpad of planned features and ideas for Bash Agent. Items are roughly ord
 ---
 
 ## ✅ Completed
+- **Fully local semantic search (EmbeddingGemma-2):** `search` no longer calls
+  OpenRouter. Embeddings are computed locally with `google/embeddinggemma-2`
+  through the Rust `egemma2` runtime, on the **CPU in FP32 with at most 4
+  threads** (`--threads 4 --small-threads 4` + `RAYON_NUM_THREADS=4`). Documents
+  are indexed with the `Document` prompt and queries use `SearchQuery`.
+  Ranking is cosine-only (the remote LLM re-ranker was removed). Weights
+  (~1.5 GB) are fetched once via `bagent-download-model` (or `./install.sh`)
+  into a shared per-user dir (`~/.local/share/bash-agent/models/embeddinggemma-2`,
+  XDG-aware); there is no network at query time. Auto-download is OFF by
+  default so `search` never stalls on a giant fetch — opt in with
+  `BASH_AGENT_AUTO_DOWNLOAD_MODEL=1`, override the path with
+  `BASH_AGENT_MODEL_DIR` / `EGEMMA2_MODEL_DIR`. New modules:
+  `bash_agent/embeddings.py` (`LocalEmbedder`, `get_embedder()` singleton,
+  `model_dir()`/`model_available()`/`ensure_model()`/`ModelNotInstalledError`)
+  and `bash_agent/install_models.py`. Installed via the
+  `[local-embeddings]` extra (`egemma2[hub]`). Covered by
+  `tests/unit/test_embeddings_local.py`.
 - **Sub Agents / Hierarchical Orchestrator Mode:** with the opt-in `-o` /
   `--orchestrator` flag, the top-level agent runs as a planning **Orchestrator**
   that delegates tactical work to **Subagents** via the built-in

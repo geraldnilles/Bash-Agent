@@ -25,6 +25,11 @@ dependencies = [
     "litellm",
 ]
 
+[project.optional-dependencies]
+# Opt-in local embedding backend: EmbeddingGemma-2 via the Rust `egemma2`
+# runtime. Kept out of the mandatory deps so the base install stays light.
+local-embeddings = ["egemma2[hub]>=0.3.2"]
+
 [project.scripts]
 bagent = "bash_agent.main:main"
 search = "bash_agent.search:main"
@@ -32,3 +37,4 @@ transcribe = "bash_agent.transcribe:main"
 vision = "bash_agent.vision:main"
 memo = "bash_agent.memo:main"
 bhistory = "bash_agent.history:main"
+bagent-download-model = "bash_agent.install_models:main"

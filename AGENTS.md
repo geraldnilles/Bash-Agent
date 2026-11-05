@@ -32,7 +32,9 @@ bash_agent/
 ├── llm.py           # LLM provider adapter layer (OpenRouter)
 ├── prompts.py       # System prompt template generation (orchestrator + subagent prompts)
 ├── utils.py         # Misc helpers (clipboard, cleanup, vim prompt)
-├── search.py        # Semantic code search (embeddings + reranking)
+├── search.py        # Semantic code search (local EmbeddingGemma-2, CPU/FP32/4 threads)
+├── embeddings.py    # Local embedding backend — lazy egemma2 wrapper, model path resolution, get_embedder()
+├── install_models.py # One-time model downloader CLI (`bagent-download-model`, --check/--force/--model-dir)
 ├── vision.py        # Image analysis via LLM (native multimodal or fallback)
 ├── transcribe.py    # Audio transcription via LLM (native multimodal or fallback)
 ├── token_budget.py  # --token-budget parsing/derivation (absolute tokens or % of model window)
@@ -155,9 +157,9 @@ All tunable constants. **Modify this file to change defaults.**
 | `DEFAULT_ORCHESTRATOR_MAX_TOKENS` | 16384 | `config.py` / `agent.py` — max output tokens for the top-level orchestrator (2x, for longer reasoning + plan documents) |
 | `MAX_PIXELS` | 2,000,000 | `vision.py` — max image resolution |
 | `MODEL_PROVIDERS` | `{}` | `llm.py` — provider whitelist per model |
-| `APP_URL` | `"https://github.com/geraldnilles/Bash-Agent"` | `llm.py`, `agent.py`, `search.py` — OpenRouter App Attribution (`HTTP-Referer`) |
-| `APP_TITLE` | `"Bash Agent"` | `llm.py`, `agent.py`, `search.py` — OpenRouter App Attribution (`X-OpenRouter-Title`) |
-| `APP_CATEGORIES` | `"cli-agent"` | `llm.py`, `agent.py`, `search.py` — OpenRouter App Attribution (`X-OpenRouter-Categories`) |
+| `APP_URL` | `"https://github.com/geraldnilles/Bash-Agent"` | `llm.py`, `agent.py` — OpenRouter App Attribution (`HTTP-Referer`) |
+| `APP_TITLE` | `"Bash Agent"` | `llm.py`, `agent.py` — OpenRouter App Attribution (`X-OpenRouter-Title`) |
+| `APP_CATEGORIES` | `"cli-agent"` | `llm.py`, `agent.py` — OpenRouter App Attribution (`X-OpenRouter-Categories`) |
 
 **Color constants** (`COLOR_CMD`, `COLOR_OUT`, etc.) are ANSI escape codes for terminal output. Only used in `agent.py`'s console display.
 
@@ -295,9 +297,9 @@ Abstraction layer over the OpenRouter backend. Normalizes payloads and request s
 
 **`get_llm_client()`**: Returns a cached `openai.OpenAI` client instance configured with `OPENROUTER_API_KEY` and `OPENROUTER_BASE_URL`.
 
-**`get_attribution_headers()`**: Returns the OpenRouter App Attribution headers (`HTTP-Referer`, `X-OpenRouter-Title`, `X-OpenRouter-Categories`) built from the `APP_URL`, `APP_TITLE`, and `APP_CATEGORIES` config constants. These identify this application on OpenRouter's analytics dashboards and public model rankings. Used by every OpenRouter-backed request (chat, embedding, model-metadata probes in `agent.py`, and the rerank call in `search.py`).
+**`get_attribution_headers()`**: Returns the OpenRouter App Attribution headers (`HTTP-Referer`, `X-OpenRouter-Title`, `X-OpenRouter-Categories`) built from the `APP_URL`, `APP_TITLE`, and `APP_CATEGORIES` config constants. These identify this application on OpenRouter's analytics dashboards and public model rankings. Used by every OpenRouter-backed request (chat, embedding, and the model-metadata probes in `agent.py`). Note: `search.py` is now fully local and makes no OpenRouter calls.
 
-**Session id (cache routing)**: `set_session_id()` / `get_session_id()` manage a module-level session identifier. `Agent.__init__()` calls `llm.set_session_id(self.uuid)` once the session UUID is resolved (fresh or resumed), so ALL OpenRouter calls in one session (chat, embedding, and the rerank call in `search.py` via `llm.get_session_id()`) carry the same `session_id`. OpenRouter uses this for consistent request routing, improving prompt-cache hits. When unset, no `session_id` key is added to any payload.
+**Session id (cache routing)**: `set_session_id()` / `get_session_id()` manage a module-level session identifier. `Agent.__init__()` calls `llm.set_session_id(self.uuid)` once the session UUID is resolved (fresh or resumed), so ALL OpenRouter calls in one session (chat and embedding) carry the same `session_id`. (`search.py` no longer makes OpenRouter calls — it embeds locally and never touches `llm.get_session_id()`.) OpenRouter uses this for consistent request routing, improving prompt-cache hits. When unset, no `session_id` key is added to any payload.
 
 **`create_chat_completion(model, messages, max_tokens, extra_body, reasoning_effort)`**: The main LLM call:
 - Injects `extra_headers = get_attribution_headers()` on every request
@@ -305,7 +307,7 @@ Abstraction layer over the OpenRouter backend. Normalizes payloads and request s
 - Injects `reasoning.effort` into `extra_body`
 - Injects `provider.only` whitelist from `MODEL_PROVIDERS` config
 
-**`create_embedding(model, input_texts)`**: Thin wrapper for embedding generation (used by `search.py`). Attaches `extra_headers = get_attribution_headers()` and `session_id` (when set) on every request.
+**`create_embedding(model, input_texts)`**: Thin wrapper for remote (OpenRouter) embedding generation. Attaches `extra_headers = get_attribution_headers()` and `session_id` (when set) on every request. NOTE: `search.py` no longer uses this — semantic search embeds locally via `bash_agent/embeddings.py`.
 
 ---
 
@@ -346,27 +348,79 @@ Generates the massive system prompt that defines the agent's behavior. Key funct
 
 ---
 
-### Semantic Search: `search.py`
+### Semantic Search: `search.py` (+ `embeddings.py`, `install_models.py`)
 
-Standalone CLI (`search` command). Indexes the project directory using OpenAI-compatible embeddings with re-ranking.
+Standalone CLI (`search` command). Indexes the project directory using a
+**local** embedding model — Google's `google/embeddinggemma-2` driven by the
+Rust `egemma2` runtime. There are **no network calls at query time** and no
+remote re-ranking.
 
 **Architecture:**
 1. Embeddings are cached in `.bash_agent_tmp/embeddings.json` keyed by file path
+   (the `_model` key records the backend id; a change invalidates the cache)
 2. File hashes detect changes — only changed/new files are re-embedded
-3. On query: embed the query, compute cosine similarity against all files, take top N×5 candidates, re-rank using the LLM, return top N
-4. Files excluded by `.gitignore` patterns and common binary directories (`venv/`, `node_modules/`, `.git/`, etc.) are skipped
-5. A sentinel file `.bash_agent_tmp/search_disabled` in the project directory disables search entirely
+3. Documents are embedded with the `Document` prompt and the query with the
+   `SearchQuery` prompt (EmbeddingGemma is trained with distinct prompts, which
+   materially improves ranking)
+4. On query: embed the query, compute cosine similarity against every stored
+   document vector, sort descending, return top N. Ranking is **cosine-only**.
+5. Files excluded by `.gitignore` patterns and common binary directories
+   (`venv/`, `node_modules/`, `.git/`, etc.) are skipped
+6. A sentinel file `.bash_agent_tmp/search_disabled` disables search entirely
 
 **Entry point:** `search.main()` — parses args, orchestrates indexing + query.
+One `LocalEmbedder` is created per run (model loads once).
 
 **Key functions:**
 - `load_embeddings_db()` / `save_embeddings_db()` — JSON persistence
 - `get_all_files(root_dir)` — walks directory tree, applies exclusion rules
 - `get_file_hash(path)` — MD5 hash for change detection
-- `get_file_content(file_path, root_dir, max_chars)` — reads file content (truncated for display)
-- `fetch_embedding(client, texts)` — batches embedding API calls (batch size 10)
+- `get_file_content(file_path, root_dir, max_chars)` — reads file content (truncated)
+- `fetch_embedding(embedder, texts, prompt_name)` — thin wrapper over `embedder.embed`
 - `cosine_similarity(a, b)` — numpy dot product of normalized vectors
-- `rerank_documents(client, query, docs, top_k)` — LLM-based re-ranking of candidates
+
+**Local backend (`bash_agent/embeddings.py`):**
+- `LocalEmbedder` lazily spawns `egemma2` on first `embed()`; constructing it is
+  cheap and does NOT import `egemma2`.
+- Spawn contract: `egemma2 --device cpu --model-dir DIR --max-tokens 2048 serve
+  --threads 4 --small-threads 4`, with `RAYON_NUM_THREADS=4`,
+  `EGEMMA2_MODEL_DIR=DIR`, `HF_HUB_OFFLINE=1` forced in the environment.
+- **CPU + FP32 + 4 cores** are hard requirements (`precision=None` → no
+  `--tf32`/`--bf16`, which are CUDA-only knobs).
+- `get_embedder(**kwargs)` returns a cached singleton; `reset_embedder()` closes
+  and clears it (used by tests).
+- `embed_documents(texts)` → `Document` prompt; `embed_query(text)` →
+  `SearchQuery` prompt.
+- `model_dir()` precedence: `BASH_AGENT_MODEL_DIR` > `EGEMMA2_MODEL_DIR` >
+  `default_model_dir()` (`$XDG_DATA_HOME/bash-agent/models/embeddinggemma-2`,
+  i.e. `~/.local/share/bash-agent/models/embeddinggemma-2` by default).
+- `model_available(path)` → True only when BOTH `config.json` and
+  `model.safetensors` exist.
+- `ensure_model(download=False)` raises `ModelNotInstalledError` with an
+  actionable `bagent-download-model` hint when the weights are absent.
+- **Auto-download is OFF by default.** A plain `search` run never pulls the
+  1.5 GB weights at query time. Escape hatches:
+  `BASH_AGENT_AUTO_DOWNLOAD_MODEL=1` opts in; `BASH_AGENT_NO_AUTO_DOWNLOAD=1`
+  forces off (and wins over the opt-in).
+
+**Model installer (`bash_agent/install_models.py`, `bagent-download-model`):**
+- One-time `huggingface_hub.snapshot_download` into the shared model dir with
+  `allow_patterns=["*.json", "*.jinja", "model.safetensors"]` (~1.5 GB).
+- `download()` short-circuits cheaply when the model is already present.
+- `main()` supports `--model-dir`, `--revision`, `--force`, and `--check`
+  (exit 0 if installed, 1 if not).
+- Installed alongside the optional `egemma2[hub]` extra by the root
+  `install.sh` (`SKIP_MODEL_DOWNLOAD=1` skips the weights step).
+
+**Model dir layout (what the binary reads):**
+```
+~/.local/share/bash-agent/models/embeddinggemma-2/
+├── config.json            # required (marker)
+├── model.safetensors      # required (~1.49 GB, LFS)
+├── tokenizer.json / tokenizer_config.json / special_tokens_map.json
+├── sentence_*.jinja        # prompt templates (Document / SearchQuery)
+└── ...small config json
+```
 
 ---
 
@@ -678,7 +732,7 @@ openai           # LLM client (OpenRouter)
 litellm          # Vendor-neutral token counting (token_counter; lazy import)
 numpy            # Embedding similarity calculations
 Pillow           # Image resizing for vision
-requests         # HTTP calls (search reranking via OpenRouter API)
+requests         # HTTP calls for other tools; search.py no longer HTTPs but keeps the import for the test harness
 ```
 
 All are declared in `pyproject.toml`. Note: `litellm` is imported lazily by

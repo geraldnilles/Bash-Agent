@@ -53,8 +53,23 @@ git clone https://github.com/geraldnilles/Bash-Agent
 cd Bash-Agent
 python3 -m venv venv
 . venv/bin/activate
-pip install -e .
+
+# Recommended: one-shot installer (installs the local embedding extra and
+# downloads the ~1.5 GB embedding model once).
+./install.sh
+
+# ...or do it by hand:
+# pip install -e '.[local-embeddings]'   # adds the `egemma2` runtime
+# bagent-download-model                  # fetches google/embeddinggemma-2
 ```
+
+`search` needs the optional `local-embeddings` extra and its model weights.
+The weights live in a shared, per-user directory
+(`~/.local/share/bash-agent/models/embeddinggemma-2`, honouring
+`XDG_DATA_HOME`) so the download happens only once per machine. If you skip
+this step, `search` exits with an actionable error telling you to run
+`bagent-download-model` — it will **not** silently download 1.5 GB at query
+time.
 
 ### Configuration
 
@@ -243,7 +258,29 @@ search "where is the authentication logic" -n 5
 search "database connection pooling" -n 10
 ```
 
-Uses OpenAI-compatible embeddings with re-ranking for accuracy. Indexes your entire project tree and updates incrementally.
+Embeddings are computed **locally** with Google's
+[EmbeddingGemma-2](https://huggingface.co/google/embeddinggemma-2) model
+(`google/embeddinggemma-2`) via the Rust `egemma2` runtime — no network calls
+are made at query time.
+
+- **Local & private:** every query runs on your machine.
+- **CPU / FP32:** full-precision float32 on the CPU (no TF32/BF16, which are
+  CUDA-only knobs).
+- **Capped at 4 cores:** `--threads 4 --small-threads 4` plus
+  `RAYON_NUM_THREADS=4`, so indexing never oversubscribes the machine.
+- **Separate query/document prompts:** documents are indexed with the
+  `Document` prompt and queries use `SearchQuery`, which meaningfully improves
+  ranking quality.
+- **Weights downloaded once:** to
+  `~/.local/share/bash-agent/models/embeddinggemma-2` (XDG-aware) and shared
+  across every project. Fetch them with `bagent-download-model` (run by
+  `install.sh`).
+
+It indexes your entire project tree and updates incrementally. Override the
+model location with `BASH_AGENT_MODEL_DIR` (highest precedence) or
+`EGEMMA2_MODEL_DIR`; opt into a first-use download with
+`BASH_AGENT_AUTO_DOWNLOAD_MODEL=1` (or force it off with
+`BASH_AGENT_NO_AUTO_DOWNLOAD=1`).
 
 ### History Viewer
 

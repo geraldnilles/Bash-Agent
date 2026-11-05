@@ -3,3 +3,7 @@ numpy
 Pillow
 requests
 litellm
+
+# Optional local embedding backend (NOT required for base install):
+#   pip install 'bash-agent[local-embeddings]'   # pulls egemma2[hub]>=0.3.2
+# Then download the ~1.5GB model weights once with: bagent-download-model
