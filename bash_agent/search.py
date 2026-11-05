@@ -111,18 +111,52 @@ def save_embeddings_db(db):
         json.dump(db, f, indent=2)
 
 
-def get_file_content(file_path, root_dir, max_chars=MAX_INDEX_CHARS):
-    """Read file content for embedding. Skip binary files."""
+def get_index_item(file_path, root_dir, max_chars=MAX_INDEX_CHARS, allow_media=True):
+    """Return ``(payload, modality)`` for *file_path*, or ``(None, None)``.
+
+    *payload* is either the (truncated) utf-8 text of the file -- when
+    ``modality == "text"`` -- or the absolute filesystem path for
+    ``"image"``/``"audio"``/``"video"`` records, which are embedded by the
+    model's non-text towers.
+
+    Dispatch is extension-first: a media extension always wins, even if the
+    bytes happen to decode as utf-8 (a PNG rarely does, but a small GIF might).
+    ``.svg`` is *not* in the image set, so it correctly stays text.
+    """
+    full_path = os.path.join(root_dir, file_path)
+
+    if allow_media:
+        modality = embeddings.modality_for_path(file_path)
+        if modality is not None:
+            try:
+                size = os.path.getsize(full_path)
+            except OSError:
+                return None, None
+            if size > embeddings.MAX_MEDIA_BYTES:
+                return None, None
+            return os.path.abspath(full_path), modality
+
     try:
-        full_path = os.path.join(root_dir, file_path)
         with open(full_path, "r", encoding="utf-8") as f:
             content = f.read()
             # Truncate very long files (CPU + embedding quality).
             if len(content) > max_chars:
                 content = content[:max_chars] + f"\n... [truncated {len(content) - max_chars} characters]"
-            return content
+            return content, "text"
     except (UnicodeDecodeError, PermissionError, FileNotFoundError):
-        return None
+        return None, None
+
+
+def get_file_content(file_path, root_dir, max_chars=MAX_INDEX_CHARS):
+    """Read file content for embedding. Skip binary files.
+
+    Thin, text-only wrapper around :func:`get_index_item` kept for backwards
+    compatibility (media files are treated as unindexable here).
+    """
+    payload, _modality = get_index_item(
+        file_path, root_dir, max_chars=max_chars, allow_media=False
+    )
+    return payload
 
 
 def fetch_embedding(embedder, texts, prompt_name=None, titles=None):
@@ -159,6 +193,32 @@ def main():
     parser.add_argument("query", type=str, help="The search query")
     parser.add_argument("-n", "--top-k", type=int, default=5, help="Number of results to return (default: 5)")
     parser.add_argument("--debug", action="store_true", help="Enable verbose debug/informational output")
+    parser.add_argument(
+        "--media",
+        dest="allow_media",
+        action="store_true",
+        default=True,
+        help="Index image/audio/video files too (default: enabled)",
+    )
+    parser.add_argument(
+        "--no-media",
+        dest="allow_media",
+        action="store_false",
+        help="Index text files only (skip images, audio and video)",
+    )
+    parser.add_argument(
+        "--max-media-files",
+        type=int,
+        default=200,
+        help="Cap on NEW media files embedded per run (default: 200)",
+    )
+    parser.add_argument(
+        "--no-audio-transcode",
+        dest="audio_transcode",
+        action="store_false",
+        default=True,
+        help="Do not shell out to ffmpeg for mp3/flac/ogg audio; skip such files",
+    )
     args = parser.parse_args()
 
     def debug_print(*a, **kw):
@@ -244,55 +304,112 @@ def main():
             )
         embedded_count = 0
 
-        # Fetch embeddings for files that need it (batched)
+        total_to_embed = len(needs_embedding)
+        media_budget = max(0, int(args.max_media_files))
+        media_skipped_by_cap = 0
+
+        def _store(file_path, embedding, modality):
+            """Record one embedding (with its modality) in the DB."""
+            nonlocal embedded_count
+            full_path = os.path.join(root_dir, file_path)
+            file_hash = get_file_hash(full_path)
+            db[file_path] = {
+                "hash": file_hash,
+                "embedding": embedding,
+                "modality": modality,
+            }
+            embedded_count += 1
+            print(
+                f"  [{embedded_count}/{total_to_embed}] {file_path}",
+                file=sys.stderr,
+                flush=True,
+            )
+
+        # Fetch embeddings for files that need it (batched). Each batch is
+        # partitioned into text (embedded as one document batch, preserving the
+        # historical title-prefixed format) and media (embedded one file at a
+        # time so a single unsupported/corrupt file cannot abort the run).
         for batch_start in range(0, len(needs_embedding), BATCH_SIZE):
             batch_end = min(batch_start + BATCH_SIZE, len(needs_embedding))
             batch = needs_embedding[batch_start:batch_end]
             debug_print(f"Embedding batch {batch_start+1}-{batch_end}/{len(needs_embedding)}", file=sys.stderr)
 
-            # Collect content for this batch
+            # Partition this batch into text and media work items.
             batch_contents = []
             batch_file_paths = []
+            batch_media = []  # list of (payload_path, rel_path, modality)
             for file_path in batch:
-                content = get_file_content(file_path, root_dir)
-                if content is not None:
-                    batch_contents.append(content)
+                payload, modality = get_index_item(
+                    file_path, root_dir, allow_media=args.allow_media
+                )
+                if payload is None:
+                    continue
+                if modality == "text":
+                    batch_contents.append(payload)
                     batch_file_paths.append(file_path)
+                else:
+                    batch_media.append((payload, file_path, modality))
 
-            if not batch_contents:
-                continue
+            if batch_contents:
+                try:
+                    # Corpus documents carry their file path as the title so
+                    # the embedding includes ``title: <path> | text: <content>``.
+                    vecs = fetch_embedding(
+                        embedder, batch_contents, titles=batch_file_paths
+                    )
+                except embeddings.ModelNotInstalledError as exc:
+                    # Fatal: the backend/model is unusable. Do not pretend the
+                    # index is complete; persist whatever did succeed and abort.
+                    save_embeddings_db(db)
+                    print(f"Search unavailable: {exc}", file=sys.stderr)
+                    sys.exit(1)
+                except Exception as e:
+                    # Any other failure means we cannot build a trustworthy
+                    # index. Save the batches that already succeeded so work is
+                    # not lost, then abort loudly with a non-zero exit code.
+                    print(f"Error embedding batch {batch_start+1}-{batch_end}: {e}", file=sys.stderr)
+                    print("Indexing aborted; partial index saved.", file=sys.stderr)
+                    save_embeddings_db(db)
+                    sys.exit(1)
 
-            try:
-                # Corpus documents carry their file path as the title so the
-                # embedding includes ``title: <path> | text: <content>``.
-                vecs = fetch_embedding(
-                    embedder, batch_contents, titles=batch_file_paths
-                )
-            except embeddings.ModelNotInstalledError as exc:
-                # Fatal: the backend/model is unusable. Do not pretend the
-                # index is complete; persist whatever did succeed and abort.
-                save_embeddings_db(db)
-                print(f"Search unavailable: {exc}", file=sys.stderr)
-                sys.exit(1)
-            except Exception as e:
-                # Any other failure means we cannot build a trustworthy index.
-                # Save the batches that already succeeded so work is not lost,
-                # then abort loudly with a non-zero exit code.
-                print(f"Error embedding batch {batch_start+1}-{batch_end}: {e}", file=sys.stderr)
-                print("Indexing aborted; partial index saved.", file=sys.stderr)
-                save_embeddings_db(db)
-                sys.exit(1)
+                for file_path, embedding in zip(batch_file_paths, vecs):
+                    _store(file_path, embedding, "text")
 
-            for file_path, embedding in zip(batch_file_paths, vecs):
-                full_path = os.path.join(root_dir, file_path)
-                file_hash = get_file_hash(full_path)
-                db[file_path] = {"hash": file_hash, "embedding": embedding}
-                embedded_count += 1
-                print(
-                    f"  [{embedded_count}/{len(needs_embedding)}] {file_path}",
-                    file=sys.stderr,
-                    flush=True,
-                )
+            # Media files: embedded individually, failures are non-fatal.
+            for payload_path, file_path, modality in batch_media:
+                if media_budget <= 0:
+                    media_skipped_by_cap += 1
+                    continue
+                media_budget -= 1
+                try:
+                    vecs = embedder.embed_media(
+                        [payload_path],
+                        transcode_audio=args.audio_transcode,
+                    )
+                    if not vecs:
+                        # e.g. non-WAV audio with --no-audio-transcode.
+                        debug_print(
+                            f"  skipped {file_path} (no transcode requested)",
+                            file=sys.stderr,
+                        )
+                        media_budget += 1
+                        continue
+                    embedding = vecs[0]
+                except embeddings.ModelNotInstalledError as exc:
+                    save_embeddings_db(db)
+                    print(f"Search unavailable: {exc}", file=sys.stderr)
+                    sys.exit(1)
+                except Exception as e:
+                    print(f"Warning: skipping {file_path}: {e}", file=sys.stderr)
+                    continue
+                _store(file_path, embedding, modality)
+
+        if media_skipped_by_cap:
+            print(
+                f"Warning: --max-media-files={args.max_media_files} reached; "
+                f"skipped {media_skipped_by_cap} media file(s) this run.",
+                file=sys.stderr,
+            )
 
         # Save updated database
         if needs_embedding:
@@ -304,16 +421,53 @@ def main():
             )
             debug_print(f"Saved embeddings database to {EMBEDDINGS_DB}", file=sys.stderr)
 
-        # Get query embedding (SearchQuery prompt for best query/document separation)
-        debug_print(f"Embedding query: {args.query[:50]}...", file=sys.stderr)
-        try:
-            query_embedding = fetch_embedding(embedder, [args.query], prompt_name="SearchQuery")[0]
-        except embeddings.ModelNotInstalledError as exc:
-            print(f"Search unavailable: {exc}", file=sys.stderr)
-            sys.exit(1)
-        except Exception as e:
-            print(f"Error embedding query: {e}", file=sys.stderr)
-            sys.exit(1)
+        # Get query embedding. A *media* file path used as the query is
+        # embedded by the matching tower (no prompt); anything else is a text
+        # query embedded with the SearchQuery prompt for best separation.
+        query_modality = None
+        if args.allow_media and os.path.exists(args.query):
+            query_modality = embeddings.modality_for_path(args.query)
+
+        if query_modality is not None:
+            debug_print(
+                f"Embedding {query_modality} query: {args.query[:50]}...",
+                file=sys.stderr,
+            )
+            try:
+                query_embedding = embedder.embed_media(
+                    [os.path.abspath(args.query)],
+                    transcode_audio=args.audio_transcode,
+                )[0]
+            except embeddings.ModelNotInstalledError as exc:
+                print(f"Search unavailable: {exc}", file=sys.stderr)
+                sys.exit(1)
+            except Exception as e:
+                print(f"Error embedding media query: {e}", file=sys.stderr)
+                sys.exit(1)
+        else:
+            # SearchQuery prompt for best query/document separation.
+            debug_print(f"Embedding query: {args.query[:50]}...", file=sys.stderr)
+            try:
+                query_embedding = fetch_embedding(embedder, [args.query], prompt_name="SearchQuery")[0]
+            except embeddings.ModelNotInstalledError as exc:
+                print(f"Search unavailable: {exc}", file=sys.stderr)
+                sys.exit(1)
+            except Exception as e:
+                print(f"Error embedding query: {e}", file=sys.stderr)
+                sys.exit(1)
+
+        if args.debug:
+            counts = {}
+            for _key, _data in db.items():
+                if _key == "_model" or not isinstance(_data, dict):
+                    continue
+                _mod = _data.get("modality", "text")
+                counts[_mod] = counts.get(_mod, 0) + 1
+            debug_print(
+                "Index by modality: "
+                + ", ".join(f"{k}={v}" for k, v in sorted(counts.items())),
+                file=sys.stderr,
+            )
 
         # Rank purely by cosine similarity (query vs stored doc embeddings).
         results = []

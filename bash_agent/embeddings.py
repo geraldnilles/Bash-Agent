@@ -18,7 +18,9 @@ Design choices
 Importing this module is cheap: ``egemma2`` and the model are only
 touched when an :class:`LocalEmbedder` is actually constructed / used.
 """
+import hashlib
 import os
+import subprocess
 import sys
 import threading
 from typing import Iterable, List, Optional, Sequence, Union
@@ -51,6 +53,45 @@ _REQUIRED_FILES = ("config.json", "model.safetensors")
 DOCUMENT_TEMPLATE = "title: {title} | text: {content}"
 #: Placeholder used when a document has no title of its own.
 NO_TITLE = "none"
+
+
+# --- Multimodal support -----------------------------------------------------
+
+#: Image formats the egemma2 vision tower accepts.
+IMAGE_EXTENSIONS = frozenset(
+    {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".tif", ".tiff"}
+)
+#: Audio formats embedded natively (egemma2 accepts WAV only).
+AUDIO_EXTENSIONS = frozenset({".wav", ".wave"})
+#: Audio formats we can transcode to WAV with ffmpeg before embedding.
+AUDIO_TRANSCODE_EXTENSIONS = frozenset(
+    {".mp3", ".flac", ".ogg", ".oga", ".m4a", ".aac", ".opus", ".wma"}
+)
+#: Video formats (require ffmpeg/ffprobe at embed time).
+VIDEO_EXTENSIONS = frozenset(
+    {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v"}
+)
+#: Every extension that must be routed through the media (non-text) path.
+MEDIA_EXTENSIONS = (
+    IMAGE_EXTENSIONS
+    | AUDIO_EXTENSIONS
+    | AUDIO_TRANSCODE_EXTENSIONS
+    | VIDEO_EXTENSIONS
+)
+
+#: Modality labels recorded per DB record.
+MODALITY_TEXT = "text"
+MODALITY_IMAGE = "image"
+MODALITY_AUDIO = "audio"
+MODALITY_VIDEO = "video"
+
+#: Refuse to embed media files bigger than this (protects the CPU/time budget:
+#: images cost ~5-6s and video ~9-10s per file on 4 threads).
+MAX_MEDIA_BYTES = 32 * 1024 * 1024
+#: Audio longer than this is truncated by egemma2 anyway; convert with a cap.
+MAX_AUDIO_SECONDS = 30
+#: Timeout (seconds) for a single ffmpeg transcode.
+AUDIO_TRANSCODE_TIMEOUT = 120
 
 
 class ModelNotInstalledError(RuntimeError):
@@ -164,6 +205,147 @@ def format_document(content: str, title: Optional[str] = None) -> str:
     return DOCUMENT_TEMPLATE.format(title=clean_title, content=content)
 
 
+# --- Multimodal helpers -----------------------------------------------------
+
+def default_media_cache_dir() -> str:
+    """Return the default cache directory for transcoded audio.
+
+    Lives under ``.bash_agent_tmp/`` because that is the only scratch tree the
+    agent sandbox guarantees is writable. Resolved relative to the *current*
+    working directory at call time (not import time).
+    """
+    return os.path.abspath(os.path.join(".bash_agent_tmp", "media_cache"))
+
+
+def modality_for_path(path) -> Optional[str]:
+    """Return ``"image"``/``"audio"``/``"video"`` for *path*, else ``None``.
+
+    Dispatch is purely extension-based and case-insensitive. Anything unknown
+    (including ``.svg``, which is text) yields ``None`` and is handled by the
+    text path. ``.mp3``/``.flac``/... are reported as ``"audio"`` because they
+    can be transcoded to WAV before embedding.
+    """
+    if path is None:
+        return None
+    suffix = os.path.splitext(str(path))[1].lower()
+    if suffix in IMAGE_EXTENSIONS:
+        return MODALITY_IMAGE
+    if suffix in AUDIO_EXTENSIONS or suffix in AUDIO_TRANSCODE_EXTENSIONS:
+        return MODALITY_AUDIO
+    if suffix in VIDEO_EXTENSIONS:
+        return MODALITY_VIDEO
+    return None
+
+
+def embed_input_for_media(path) -> dict:
+    """Return the egemma2 input dict for a media file path.
+
+    The path is made absolute and stringified so it does not depend on the
+    caller's cwd. ``egemma2`` dispatches on the *dict key*, which sidesteps the
+    trap that a bare ``str`` path is always embedded as TEXT.
+    """
+    modality = modality_for_path(path)
+    if modality is None:
+        raise ValueError(
+            f"Unsupported media type for {path!r} (extension not recognised)"
+        )
+    return {modality: os.path.abspath(os.fspath(path))}
+
+
+def _unlink_quietly(path: str) -> None:
+    """Remove *path*, ignoring any error (used to clean partial ffmpeg output)."""
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+
+
+def _audio_cache_key(src_path, max_seconds: int) -> str:
+    """Return a cache key covering the source identity and the truncation cap."""
+    st = os.stat(src_path)
+    raw = "|".join(
+        [
+            os.path.abspath(os.fspath(src_path)),
+            str(st.st_size),
+            str(st.st_mtime_ns),
+            str(int(max_seconds)),
+        ]
+    )
+    return hashlib.md5(raw.encode("utf-8")).hexdigest()
+
+
+def transcode_audio_to_wav(
+    src_path,
+    cache_dir: Optional[str] = None,
+    max_seconds: int = MAX_AUDIO_SECONDS,
+) -> str:
+    """Convert any ffmpeg-readable audio to 16kHz mono PCM-s16le WAV (cached).
+
+    The output is keyed on the source's absolute path, size, mtime and the
+    ``max_seconds`` cap, so an unchanged source is only converted once. The
+    cached WAV is returned directly on a cache hit.
+
+    Raises :class:`RuntimeError` (with the ffmpeg stderr tail) on any failure,
+    or when ``ffmpeg`` is not installed.
+    """
+    cache_dir = cache_dir or default_media_cache_dir()
+    os.makedirs(cache_dir, exist_ok=True)
+
+    try:
+        key = _audio_cache_key(src_path, max_seconds)
+    except OSError as exc:
+        raise RuntimeError(f"Cannot stat audio file {src_path!r}: {exc}") from exc
+    out_path = os.path.join(cache_dir, f"{key}.wav")
+    if os.path.isfile(out_path) and os.path.getsize(out_path) > 0:
+        return out_path
+
+    cmd = [
+        "ffmpeg", "-v", "error", "-y",
+        "-i", os.fspath(src_path),
+        "-t", str(int(max_seconds)),
+        "-ar", "16000",
+        "-ac", "1",
+        "-c:a", "pcm_s16le",
+        out_path,
+    ]
+    try:
+        result = subprocess.run(
+            cmd,
+            # ffmpeg only reads stdin for interactive commands, which a batch
+            # transcode never needs; detaching it (equivalent to ffmpeg's own
+            # ``-nostdin``) also stops it consuming the parent's terminal input.
+            # ``capture_output`` redirects only stdout/stderr, hence the
+            # explicit DEVNULL. The actual safety net against a wedged ffmpeg is
+            # ``timeout=AUDIO_TRANSCODE_TIMEOUT`` plus the partial-file cleanup
+            # below -- not this guard.
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=AUDIO_TRANSCODE_TIMEOUT,
+        )
+    except FileNotFoundError as exc:
+        raise RuntimeError(
+            "ffmpeg is required to embed non-WAV audio but was not found on "
+            "PATH. Install ffmpeg, or pass --no-audio-transcode / --no-media."
+        ) from exc
+    except subprocess.TimeoutExpired as exc:
+        _unlink_quietly(out_path)
+        raise RuntimeError(
+            f"ffmpeg timed out after {AUDIO_TRANSCODE_TIMEOUT}s converting "
+            f"{src_path!r}"
+        ) from exc
+
+    if result.returncode != 0:
+        _unlink_quietly(out_path)
+        tail = " | ".join((result.stderr or "").strip().splitlines()[-5:])
+        raise RuntimeError(f"ffmpeg failed converting {src_path!r}: {tail}")
+
+    if not (os.path.isfile(out_path) and os.path.getsize(out_path) > 0):
+        _unlink_quietly(out_path)
+        raise RuntimeError(f"ffmpeg produced no audio for {src_path!r}")
+    return out_path
+
+
 # --- Embedder ---------------------------------------------------------------
 
 class LocalEmbedder:
@@ -179,9 +361,18 @@ class LocalEmbedder:
         threads: int = DEFAULT_THREADS,
         max_tokens: int = 2048,
         auto_download: bool = False,
+        media_cache_dir: Optional[str] = None,
     ) -> None:
         self.threads = max(1, int(threads))
         self.max_tokens = int(max_tokens)
+        # Where transcoded audio clips are cached. ``None`` -> the runtime
+        # default (``<cwd>/.bash_agent_tmp/media_cache``), resolved eagerly so a
+        # later chdir cannot move it.
+        self.media_cache_dir = (
+            os.path.abspath(os.fspath(media_cache_dir))
+            if media_cache_dir is not None
+            else default_media_cache_dir()
+        )
         # Downloading the ~1.5 GB weights is an INSTALL-time concern
         # (`bagent-download-model`, run by install.sh). We therefore default to
         # NO auto-download so a plain `search` invocation can never block on a
@@ -251,17 +442,84 @@ class LocalEmbedder:
     # -- embedding -----------------------------------------------------------
     def embed(
         self,
-        texts: Union[str, Sequence[str]],
+        texts: Union[
+            str,
+            os.PathLike,
+            dict,
+            Sequence[Union[str, os.PathLike, dict]],
+        ],
         prompt_name: Optional[str] = None,
     ) -> List[List[float]]:
-        """Embed one or more strings, returning a list of float vectors."""
+        """Embed one or more inputs, returning a list of float vectors.
+
+        *texts* may be a plain string (embedded as TEXT), a single
+        :class:`os.PathLike` or media dict, or a sequence mixing all three.
+        Paths and dicts are passed through to the backend **unconverted** so
+        egemma2 can dispatch them by extension / dict key; wrapping a path in
+        ``str`` would silently embed the filename as text instead.
+        """
         if isinstance(texts, str):
+            batch: List[object] = [texts]
+        elif isinstance(texts, (os.PathLike, dict)):
             batch = [texts]
         else:
             batch = list(texts)
         if not batch:
             return []
         vectors = self.model.embed(batch, prompt_name=prompt_name)
+        return [list(map(float, vec)) for vec in vectors]
+
+    def embed_media(
+        self,
+        paths: Sequence[os.PathLike],
+        transcode_audio: bool = True,
+    ) -> List[List[float]]:
+        """Embed media files (image/audio/video) with **no** prompt applied.
+
+        The model card prescribes text prompts only; applying one to a media
+        input measurably shifts the vector away from the shared space (cosine
+        ~0.93 for an image with vs. without the ``Document`` prompt), so media
+        vectors are always computed with ``prompt_name=None``.
+
+        Non-WAV audio is transcoded to WAV first (unless *transcode_audio* is
+        false, in which case it is skipped silently). Files above
+        :data:`MAX_MEDIA_BYTES` raise :class:`ValueError`.
+        """
+        if isinstance(paths, (str, os.PathLike)):
+            path_list: List[object] = [paths]
+        else:
+            path_list = list(paths)
+
+        items: List[dict] = []
+        for path in path_list:
+            modality = modality_for_path(path)
+            if modality is None:
+                raise ValueError(
+                    f"Unsupported media type for {path!r} "
+                    "(extension not recognised)"
+                )
+            full = os.path.abspath(os.fspath(path))
+            try:
+                size = os.path.getsize(full)
+            except OSError as exc:
+                raise RuntimeError(f"Cannot stat media file {full!r}: {exc}") from exc
+            if size > MAX_MEDIA_BYTES:
+                raise ValueError(
+                    f"Media file too large to embed: {full} "
+                    f"({size} bytes > {MAX_MEDIA_BYTES} byte cap)"
+                )
+
+            suffix = os.path.splitext(full)[1].lower()
+            if modality == MODALITY_AUDIO and suffix not in AUDIO_EXTENSIONS:
+                if not transcode_audio:
+                    continue
+                full = transcode_audio_to_wav(full, self.media_cache_dir)
+
+            items.append({modality: full})
+
+        if not items:
+            return []
+        vectors = self.model.embed(items, prompt_name=None)
         return [list(map(float, vec)) for vec in vectors]
 
     def embed_documents(

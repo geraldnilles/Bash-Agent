@@ -375,6 +375,35 @@ remote re-ranking.
    (`venv/`, `node_modules/`, `.git/`, etc.) are skipped
 6. A sentinel file `.bash_agent_tmp/search_disabled` disables search entirely
 
+**Multimodal indexing (image / audio / video):** media files are embedded into
+the SAME 768-d shared space as text, so a text query can retrieve an image.
+- `embeddings.modality_for_path(path)` dispatches purely on (case-insensitive)
+  extension: `IMAGE_EXTENSIONS`, `AUDIO_EXTENSIONS` (`.wav`), transcode-only
+  audio (`AUDIO_TRANSCODE_EXTENSIONS`: mp3/flac/ogg/...), `VIDEO_EXTENSIONS`.
+  `.svg` is intentionally NOT an image (it is text).
+- **A bare `str` is always embedded as TEXT** by the backend; media must be
+  passed as a `{modality: abspath}` dict (`embed_input_for_media()`) or a
+  `pathlib.Path`. `LocalEmbedder.embed()` passes paths/dicts through
+  unconverted for this reason.
+- `LocalEmbedder.embed_media(paths, transcode_audio=True)` embeds with
+  **`prompt_name=None`** (a text prompt shifts media vectors out of the shared
+  space) and caps files at `MAX_MEDIA_BYTES` (32 MiB).
+- Non-WAV audio is transcoded by `transcode_audio_to_wav()` to 16 kHz mono
+  s16le WAV, cached under `<cwd>/.bash_agent_tmp/media_cache/` and keyed on
+  absolute path + size + mtime + the `MAX_AUDIO_SECONDS` cap.
+  **`ffmpeg` MUST be run with `stdin=subprocess.DEVNULL`**: `capture_output`
+  only redirects stdout/stderr, so an inherited TTY stdin makes ffmpeg block
+  reading the terminal and the whole indexing run hangs. (Regression test:
+  `test_transcode_audio_to_wav_argv_and_cache`.)
+- `search.py` stores a per-record `"modality"` (`text|image|audio|video`)
+  alongside `hash`/`embedding`; `EMBEDDING_FORMAT_VERSION` is unchanged (old
+  text-only DBs stay valid and gain modality on re-embed).
+- CLI: `--media` / `--no-media` (default enabled), `--max-media-files N`
+  (default 200 new media per run), `--no-audio-transcode`. A media file passed
+  as the *query* is embedded with its own tower (no prompt); with `--no-media`
+  it falls back to a text query. Media failures are non-fatal (warn + skip);
+  only `ModelNotInstalledError` aborts.
+
 **Entry point:** `search.main()` — parses args, orchestrates indexing + query.
 One `LocalEmbedder` is created per run (model loads once).
 

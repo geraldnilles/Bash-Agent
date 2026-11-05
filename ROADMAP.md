@@ -95,3 +95,19 @@ A scratchpad of planned features and ideas for Bash Agent. Items are roughly ord
 
 - **Add a budget for a particular session in $USD** — implemented via `--budget` / `-b` flag and `DEFAULT_BUDGET` config
 - **Add dict of providers for a given model slug in config.py** — implemented via `MODEL_PROVIDERS` dict in `config.py`
+- **Multimodal embeddings (image / audio / video):** `search` now indexes images
+  (`.png .jpg .jpeg .webp .gif .bmp .tif .tiff`), audio (`.wav` native; `.mp3
+  .flac .ogg .m4a .aac .opus .wma` transcoded to 16 kHz mono WAV via `ffmpeg`)
+  and video (`.mp4 .mov .mkv .webm .avi .m4v`) into the **same** L2-normalised
+  768-d embedding space as text, so a text query can match a picture and a media
+  path can be used as the query. Media vectors are embedded with `prompt_name=None`
+  (a text prompt shifts them ~0.93 cosine off the shared space) while text
+  documents keep their `title: … | text: …` prefix; each DB record now carries a
+  `modality` field (`text`/`image`/`audio`/`video`) without bumping
+  `EMBEDDING_FORMAT_VERSION`. Guardrails: a 32 MiB per-file cap, `--max-media-files`
+  (default 200 new files/run), `--no-media`, `--no-audio-transcode`, and audio
+  truncated at 30 s. Implemented in `embeddings.py`
+  (`modality_for_path`, `embed_input_for_media`, `transcode_audio_to_wav`,
+  `LocalEmbedder.embed_media`) and `search.py` (`get_index_item`, media-as-query,
+  CLI flags), covered by `tests/unit/test_embeddings_local.py` and the new
+  `tests/unit/test_search_multimodal.py`.

@@ -285,6 +285,31 @@ model location with `BASH_AGENT_MODEL_DIR` (highest precedence) or
 `BASH_AGENT_AUTO_DOWNLOAD_MODEL=1` (or force it off with
 `BASH_AGENT_NO_AUTO_DOWNLOAD=1`).
 
+**Multimodal indexing**
+
+Media files are indexed alongside your code by default, into the **same**
+embedding space — so a text query can match an image, and you can use a media
+file itself as the query (`search screenshot.png` finds visually similar files).
+
+- **Images:** `.png` `.jpg` `.jpeg` `.webp` `.gif` `.bmp` `.tif` `.tiff`
+- **Audio:** `.wav` is embedded natively; `.mp3` `.flac` `.ogg` `.m4a` `.aac`
+  `.opus` `.wma` are transcoded to 16 kHz mono WAV with `ffmpeg` first
+- **Video:** `.mp4` `.mov` `.mkv` `.webm` `.avi` `.m4v` (needs `ffmpeg`/`ffprobe`)
+
+Notes:
+
+- **Caps:** media files above **32 MiB** are skipped, and at most
+  **200** *new* media files are embedded per run (`--max-media-files N`).
+- **Prompts:** media vectors are computed with **no prompt** — a text prompt
+  measurably shifts them out of the shared space. Text documents keep the
+  `title: {title} | text: {content}` prefix.
+- **Audio is WAV-native:** non-WAV audio requires `ffmpeg` on your `PATH`; audio
+  longer than **30 s** is truncated.
+- **Opt out:** `--no-media` indexes text only; `--no-audio-transcode` skips
+  non-WAV audio instead of shelling out to `ffmpeg`.
+- Media indexing costs ~5–6 s per image, ~9–10 s per video and ~1.5 s per WAV on
+  4 threads, which is why the caps exist.
+
 ### History Viewer
 
 Inspect what the agent (and its subagents) actually said, with every role in a

@@ -34,10 +34,14 @@ class FakeEgemma2:
         self.closed = False
         FakeEgemma2.instances.append(self)
 
-    def embed(self, texts, prompt_name=None):
-        self.embed_calls.append((list(texts), prompt_name))
+    def embed(self, texts, prompt_name=None, **kwargs):
+        # Record the RAW items exactly as the backend received them, so tests
+        # can assert that Paths/dicts were NOT stringified before dispatch.
+        raw = list(texts)
+        self.embed_calls.append((raw, prompt_name))
+        self.embed_kwargs = kwargs
         # 3-dim vectors, deterministic, so tests can assert on output shape.
-        return [[0.1, 0.2, 0.3] for _ in texts]
+        return [[0.1, 0.2, 0.3] for _ in raw]
 
     def close(self):
         self.closed = True
@@ -284,3 +288,250 @@ def test_download_short_circuits_when_present(tmp_path, monkeypatch):
 
     result = install_models.download(model_path=str(d))
     assert os.path.abspath(result) == os.path.abspath(str(d))
+
+
+# --------------------------------------------------------------------------- #
+# 11. modality_for_path(): extension-based, case-insensitive dispatch
+# --------------------------------------------------------------------------- #
+@pytest.mark.parametrize(
+    "name, expected",
+    [
+        ("a.png", "image"),
+        ("a.JPG", "image"),
+        ("a.jpeg", "image"),
+        ("a.webp", "image"),
+        ("a.gif", "image"),
+        ("a.bmp", "image"),
+        ("a.tif", "image"),
+        ("a.tiff", "image"),
+        ("a.wav", "audio"),
+        ("a.WAVE", "audio"),
+        ("a.mp3", "audio"),
+        ("a.flac", "audio"),
+        ("a.ogg", "audio"),
+        ("a.oga", "audio"),
+        ("a.m4a", "audio"),
+        ("a.aac", "audio"),
+        ("a.opus", "audio"),
+        ("a.wma", "audio"),
+        ("a.mp4", "video"),
+        ("a.mov", "video"),
+        ("a.mkv", "video"),
+        ("a.webm", "video"),
+        ("a.avi", "video"),
+        ("a.m4v", "video"),
+        # Unknown / text-like extensions are NOT media.
+        ("a.txt", None),
+        ("a.py", None),
+        ("a.svg", None),  # svg is text, not raster image
+        ("noext", None),
+    ],
+)
+def test_modality_for_path(name, expected):
+    assert embeddings.modality_for_path(name) == expected
+
+
+def test_modality_for_path_uppercase_extension():
+    assert embeddings.modality_for_path("PHOTO.PNG") == "image"
+    assert embeddings.modality_for_path("Song.Mp3") == "audio"
+
+
+def test_modality_for_path_accepts_pathlike(tmp_path):
+    p = tmp_path / "clip.MP4"
+    assert embeddings.modality_for_path(p) == "video"
+
+
+def test_modality_for_path_none_input():
+    assert embeddings.modality_for_path(None) is None
+
+
+# --------------------------------------------------------------------------- #
+# 12. embed_input_for_media(): abspath dict, ValueError for unknown
+# --------------------------------------------------------------------------- #
+def test_embed_input_for_media_dispatch(tmp_path):
+    img = tmp_path / "pic.png"
+    aud = tmp_path / "clip.wav"
+    vid = tmp_path / "movie.mp4"
+    for path in (img, aud, vid):
+        path.write_bytes(b"\0")
+
+    assert embeddings.embed_input_for_media(img) == {
+        "image": os.path.abspath(str(img))
+    }
+    assert embeddings.embed_input_for_media(str(aud)) == {
+        "audio": os.path.abspath(str(aud))
+    }
+    assert embeddings.embed_input_for_media(vid) == {
+        "video": os.path.abspath(str(vid))
+    }
+
+
+def test_embed_input_for_media_unknown_raises():
+    with pytest.raises(ValueError):
+        embeddings.embed_input_for_media("notes.txt")
+
+
+# --------------------------------------------------------------------------- #
+# 13. embed(): Path / dict / mixed batches reach the backend unconverted
+# --------------------------------------------------------------------------- #
+def test_embed_accepts_single_path_unconverted(
+    clean_env, model_dir_env, fake_egemma2, tmp_path
+):
+    p = tmp_path / "pic.png"
+    p.write_bytes(b"\0")
+    emb = embeddings.LocalEmbedder()
+    emb.embed(p)
+    texts, prompt_name = FakeEgemma2.instances[0].embed_calls[0]
+    assert len(texts) == 1
+    # The RAW Path object must arrive — not str(p) — or egemma2 would embed
+    # the filename as TEXT.
+    assert texts[0] is p  # exact same object, not a str/Path round-trip
+    assert prompt_name is None
+    emb.close()
+
+
+def test_embed_mixed_sequence_unconverted(
+    clean_env, model_dir_env, fake_egemma2, tmp_path
+):
+    p = tmp_path / "clip.wav"
+    p.write_bytes(b"\0")
+    media_dict = {"image": "/abs/other.png"}
+    emb = embeddings.LocalEmbedder()
+    emb.embed(["a text", p, media_dict])
+    texts, _ = FakeEgemma2.instances[0].embed_calls[0]
+    assert texts[0] == "a text"
+    assert texts[1] == p and not isinstance(texts[1], str)  # Path intact
+    assert texts[2] == media_dict and isinstance(texts[2], dict)  # dict intact
+    emb.close()
+
+
+# --------------------------------------------------------------------------- #
+# 14. embed_media(): always no prompt; MAX_MEDIA_BYTES guard; transcode skip
+# --------------------------------------------------------------------------- #
+def test_embed_media_uses_no_prompt(
+    clean_env, model_dir_env, fake_egemma2, tmp_path
+):
+    p = tmp_path / "pic.png"
+    p.write_bytes(b"\0")
+    emb = embeddings.LocalEmbedder()
+    out = emb.embed_media([p])
+    inst = FakeEgemma2.instances[0]
+    items, prompt_name = inst.embed_calls[0]
+    assert prompt_name is None  # media vectors MUST NOT be prompted
+    assert items == [{"image": os.path.abspath(str(p))}]
+    assert out == [[0.1, 0.2, 0.3]]
+    emb.close()
+
+
+def test_embed_media_oversize_raises(
+    clean_env, model_dir_env, fake_egemma2, tmp_path, monkeypatch
+):
+    p = tmp_path / "huge.png"
+    p.write_bytes(b"\0")
+    monkeypatch.setattr(embeddings.os.path, "getsize", lambda _p: 10**12)
+    emb = embeddings.LocalEmbedder()
+    with pytest.raises(ValueError, match="too large"):
+        emb.embed_media([p])
+    emb.close()
+
+
+def test_embed_media_skips_non_wav_without_transcode(
+    clean_env, model_dir_env, fake_egemma2, tmp_path, monkeypatch
+):
+    mp3 = tmp_path / "song.mp3"
+    mp3.write_bytes(b"\0")
+
+    def _boom(*a, **k):  # pragma: no cover - must never be called
+        raise AssertionError("transcode must be skipped")
+
+    monkeypatch.setattr(embeddings, "transcode_audio_to_wav", _boom)
+    emb = embeddings.LocalEmbedder()
+    out = emb.embed_media([mp3], transcode_audio=False)
+    assert out == []  # nothing embedded, no backend call
+    # embed_media returns before touching self.model, so no backend exists.
+    assert FakeEgemma2.instances == []
+    emb.close()
+
+
+# --------------------------------------------------------------------------- #
+# 15. transcode_audio_to_wav(): argv shape, cache reuse, failure path
+# --------------------------------------------------------------------------- #
+def test_transcode_audio_to_wav_argv_and_cache(tmp_path, monkeypatch):
+    src = tmp_path / "in.mp3"
+    src.write_bytes(b"fake-mp3-bytes")
+    cache = tmp_path / "cache"
+    calls = []
+
+    class _Result:
+        returncode = 0
+        stdout = ""
+        stderr = ""
+
+    kwargs_seen = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append(cmd)
+        kwargs_seen.append(kwargs)
+        # Emulate ffmpeg: create a non-empty output file at the last argv slot.
+        with open(cmd[-1], "wb") as f:
+            f.write(b"RIFF....WAVE")
+        return _Result()
+
+    monkeypatch.setattr(embeddings.subprocess, "run", fake_run)
+
+    out1 = embeddings.transcode_audio_to_wav(src, str(cache), max_seconds=30)
+
+    assert len(calls) == 1
+    # Defensive contract: ffmpeg must NOT inherit the caller's stdin, so it can
+    # never consume the user's terminal input. This pins the intended behaviour
+    # (not a hang that has been reproduced).
+    assert kwargs_seen[0]["stdin"] is embeddings.subprocess.DEVNULL
+    argv = calls[0]
+    assert argv[0] == "ffmpeg"
+    # Exact documented argv shape.
+    assert argv[:6] == [
+        "ffmpeg", "-v", "error", "-y", "-i", os.fspath(src)
+    ]
+    assert argv[6:8] == ["-t", "30"]
+    assert argv[8:12] == ["-ar", "16000", "-ac", "1"]
+    assert argv[12] == "-c:a"
+    assert argv[13] == "pcm_s16le"
+    assert argv[14] == out1
+    assert os.path.dirname(out1) == str(cache)
+    assert out1.endswith(".wav")
+
+    # Second call must hit the cache: subprocess.run NOT called again.
+    out2 = embeddings.transcode_audio_to_wav(src, str(cache), max_seconds=30)
+    assert out2 == out1
+    assert len(calls) == 1
+
+
+def test_transcode_audio_to_wav_failure_raises(tmp_path, monkeypatch):
+    src = tmp_path / "bad.mp3"
+    src.write_bytes(b"junk")
+    cache = tmp_path / "cache"
+
+    class _Result:
+        returncode = 1
+        stdout = ""
+        stderr = "Invalid data found when processing input"
+
+    def fake_run(cmd, **kwargs):
+        return _Result()
+
+    monkeypatch.setattr(embeddings.subprocess, "run", fake_run)
+    with pytest.raises(RuntimeError, match="ffmpeg failed"):
+        embeddings.transcode_audio_to_wav(src, str(cache))
+
+
+def test_transcode_audio_to_wav_missing_ffmpeg(tmp_path, monkeypatch):
+    src = tmp_path / "in.mp3"
+    src.write_bytes(b"x")
+    cache = tmp_path / "cache"
+
+    def fake_run(cmd, **kwargs):
+        raise FileNotFoundError("ffmpeg")
+
+    monkeypatch.setattr(embeddings.subprocess, "run", fake_run)
+    with pytest.raises(RuntimeError, match="ffmpeg is required"):
+        embeddings.transcode_audio_to_wav(src, str(cache))
