@@ -367,6 +367,60 @@ class TestAgentMultimodalAttach(E2ECase):
         kinds = [p.get("type") for p in last["content"] if isinstance(p, dict)]
         self.assertIn("input_audio", kinds)
 
+    def test_oversize_image_is_rejected_with_actionable_error(self):
+        """An ATTACHED_IMAGE payload over MAX_IMAGE_BYTES must NOT be attached;
+        instead an actionable error is surfaced so the model can correct it."""
+        from bash_agent import agent as agent_mod
+        agent = self._agent()
+        # 4 raw bytes -> base64 length 8; set the cap below that.
+        data_url = "data:image/png;base64," + base64.b64encode(b"ABCD").decode()
+        agent.sandbox = FakeSandbox(
+            execute_result=(0, attached_image_block(agent.uuid, data_url))
+        )
+        with mock.patch.object(agent_mod, "MAX_IMAGE_BYTES", 2):
+            executed, _ = agent.parse_and_execute(
+                bash_block(agent.uuid, "vision img.png"))
+        self.assertTrue(executed)
+        # No image part queued / committed.
+        self.assertEqual(agent._pending_multimodal_images, [])
+        last = agent.context.history[-1]
+        # Content stays plain text (no structured image part).
+        self.assertIsInstance(last["content"], str)
+        self.assertIn("IMAGE TOO LARGE", last["content"])
+        self.assertIn("exceeds", last["content"])
+        self.assertIn("Correct this by shrinking the image", last["content"])
+
+    def test_undersize_image_still_attaches(self):
+        from bash_agent import agent as agent_mod
+        agent = self._agent()
+        data_url = "data:image/png;base64," + base64.b64encode(b"ABCD").decode()
+        agent.sandbox = FakeSandbox(
+            execute_result=(0, attached_image_block(agent.uuid, data_url))
+        )
+        with mock.patch.object(agent_mod, "MAX_IMAGE_BYTES", 1024):
+            executed, _ = agent.parse_and_execute(
+                bash_block(agent.uuid, "vision img.png"))
+        self.assertTrue(executed)
+        last = agent.context.history[-1]
+        self.assertIsInstance(last["content"], list)
+        kinds = [p.get("type") for p in last["content"] if isinstance(p, dict)]
+        self.assertIn("image_url", kinds)
+
+
+class TestImagePayloadSize(unittest.TestCase):
+    def test_data_url_size_matches_decoded_bytes(self):
+        from bash_agent.agent import _image_payload_size
+        raw = b"hello world"
+        url = "data:image/png;base64," + base64.b64encode(raw).decode()
+        self.assertEqual(_image_payload_size(url), len(raw))
+
+    def test_bare_base64_and_empty(self):
+        from bash_agent.agent import _image_payload_size
+        raw = b"abc"
+        self.assertEqual(
+            _image_payload_size(base64.b64encode(raw).decode()), len(raw))
+        self.assertEqual(_image_payload_size(""), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

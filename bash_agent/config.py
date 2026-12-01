@@ -61,6 +61,7 @@ CONTEXT_WARN_PERCENT = 99
 SCRATCHPAD_LIMIT = 80000
 OUTPUT_LIMIT = 10000
 MAX_PIXELS = 2_000_000  # Maximum image resolution (2MP) for vision/multimodal features
+MAX_IMAGE_BYTES = 20 * 1024 * 1024  # Maximum image payload size (20 MiB) attached to the conversation
 MAX_CODE_BLOCKS = 1      # Maximum number of code blocks executed per LLM response
 # Default per-block timeout (seconds) when the LLM does not specify a
 # per-command directive. A single BASH/PYTHON block may extend this up to
@@ -119,10 +120,8 @@ MODEL_PROVIDERS = {
     "deepseek/deepseek-v4-flash-0731": ["fireworks","deepseek"],
     "deepseek/deepseek-v4-flash-vision-exp": ["fireworks"],
     "deepseek/deepseek-v4.1-flash": ["deepseek","fireworks","novita"],
-    "deepseek/deepseek-v4.1-flash-1017": ["deepseek"],
-    "xiaomi/mimo-v2.5-pro": ["novita","xiaomi"],
-    "xiaomi/mimo-v2.5": ["deepinfra","novita","xiaomi" ],
-    "xiaomi/mimo-v2.6-flash": ["cohere","xiaomi"],
+    "deepseek/deepseek-v4.1-flash-1017": ["deepinfra/fp8"],
+    "xiaomi/mimo-v2.6-flash": ["deepinfra"], #"cohere","xiaomi"],
     "moonshotai/kimi-k3": ["inference-net"],
 }
 

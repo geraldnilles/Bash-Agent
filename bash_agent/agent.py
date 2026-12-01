@@ -12,7 +12,7 @@ import shlex
 from typing import List, Dict
 
 from bash_agent.prompts import get_system_prompt, get_orchestrator_system_prompt
-from bash_agent.config import DEFAULT_MODEL, DEFAULT_AUDIO_MODEL, DEFAULT_ORCHESTRATOR_MODEL, DEFAULT_SUBAGENT_MODEL, SUBAGENT_HISTORY_PREFIX, OUTPUT_LIMIT, MAX_CODE_BLOCKS, COLOR_CMD, COLOR_OUT, COLOR_PY_CMD, COLOR_COST, COLOR_RESET, DEFAULT_REASONING_EFFORT, DEFAULT_MAX_TOKENS, DEFAULT_ORCHESTRATOR_REASONING_EFFORT, DEFAULT_ORCHESTRATOR_MAX_TOKENS, DEFAULT_BUDGET, DEFAULT_ORCHESTRATOR_BUDGET, DEFAULT_SUBAGENT_BUDGET_FRACTION, MIN_SUBAGENT_BUDGET, BASH_TIMEOUT, MAX_COMMAND_TIMEOUT
+from bash_agent.config import DEFAULT_MODEL, DEFAULT_AUDIO_MODEL, DEFAULT_ORCHESTRATOR_MODEL, DEFAULT_SUBAGENT_MODEL, SUBAGENT_HISTORY_PREFIX, OUTPUT_LIMIT, MAX_CODE_BLOCKS, COLOR_CMD, COLOR_OUT, COLOR_PY_CMD, COLOR_COST, COLOR_RESET, DEFAULT_REASONING_EFFORT, DEFAULT_MAX_TOKENS, DEFAULT_ORCHESTRATOR_REASONING_EFFORT, DEFAULT_ORCHESTRATOR_MAX_TOKENS, DEFAULT_BUDGET, DEFAULT_ORCHESTRATOR_BUDGET, DEFAULT_SUBAGENT_BUDGET_FRACTION, MIN_SUBAGENT_BUDGET, BASH_TIMEOUT, MAX_COMMAND_TIMEOUT, MAX_IMAGE_BYTES
 from bash_agent.token_budget import parse_token_budget, resolve_budget
 from bash_agent.utils import cleanup_tmp_folder, copy_project_to_clipboard, get_clipboard_content, get_vim_prompt
 from bash_agent.config_file import load_config
@@ -205,6 +205,47 @@ def _build_timeout_nudge(
         f"If you want to retry with a longer timeout, add a first-line "
         f"`# timeout: N` directive to your {cmd_type} block (N in "
         f"[{BASH_TIMEOUT}, {MAX_COMMAND_TIMEOUT}]), e.g. `# timeout: 240`."
+    )
+
+
+def _image_payload_size(data_url: str) -> int:
+    """
+    Return the decoded (raw image file) size in bytes for an ATTACHED_IMAGE
+    payload. ``data_url`` is normally ``data:image/png;base64,<b64>`` but a
+    bare base64 string is tolerated too.
+
+    The size is estimated from the base64 length (each 4 base64 chars encode
+    3 bytes, minus trailing ``=`` padding) so a multi-megabyte payload is never
+    fully decoded just to be measured.
+    """
+    b64 = data_url.strip()
+    comma = b64.find(",")
+    if b64.startswith("data:") and comma != -1:
+        b64 = b64[comma + 1:]
+    b64 = b64.strip()
+    if not b64:
+        return 0
+    padding = b64.count("=", -2) if b64.endswith("=") else 0
+    return (len(b64) // 4) * 3 - padding
+
+
+def _build_oversize_image_error(size: int, limit: int) -> str:
+    """
+    Return an actionable error message for an image attachment that exceeds the
+    configured byte limit. The message is phrased so the model can learn the
+    constraint and correct its next action (resize / recompress the image).
+    """
+    limit_mib = limit / (1024 * 1024)
+    size_mib = size / (1024 * 1024)
+    return (
+        "\u26a0\ufe0f [IMAGE TOO LARGE] Image attachment rejected: the image is "
+        f"{size:,} bytes ({size_mib:.1f} MiB), which exceeds the "
+        f"{limit:,}-byte ({limit_mib:.0f} MiB) limit for images attached to the "
+        "conversation. The image was NOT attached.\n"
+        "Correct this by shrinking the image before attaching it again, e.g. "
+        "downscale it and/or recompress it (PIL: `img.thumbnail((1024, 1024))` "
+        "then `img.save(out, format=\"PNG\", optimize=True)` or save as JPEG "
+        "with a lower `quality=`). Then re-run the attach command."
     )
 
 
@@ -1011,15 +1052,28 @@ class Agent:
         aud_pattern = rf"---START_ATTACHED_AUDIO-{self.uuid}---\s*(.*?)\s*---END_ATTACHED_AUDIO-{self.uuid}---"
         image_matches = re.findall(img_pattern, raw_output, re.DOTALL)
         audio_matches = re.findall(aud_pattern, raw_output, re.DOTALL)
+        # Enforce the byte-size cap BEFORE queueing anything: an image larger
+        # than MAX_IMAGE_BYTES is rejected (never attached) and an actionable
+        # error is surfaced so the model can resize/recompress and retry.
+        attached_images = 0
+        oversize_errors = []
         for b64_url in image_matches:
-            self._pending_multimodal_images.append({"url": b64_url.strip()})
+            stripped = b64_url.strip()
+            size = _image_payload_size(stripped)
+            if size > MAX_IMAGE_BYTES:
+                oversize_errors.append(_build_oversize_image_error(size, MAX_IMAGE_BYTES))
+                continue
+            self._pending_multimodal_images.append({"url": stripped})
+            attached_images += 1
         for b64_audio in audio_matches:
             self._pending_multimodal_audio.append({"data": b64_audio.strip(), "format": "mp3"})
 
         clean_output = re.sub(img_pattern, "", raw_output, flags=re.DOTALL)
         clean_output = re.sub(aud_pattern, "", clean_output, flags=re.DOTALL).strip()
-        if image_matches:
+        if attached_images:
             clean_output = f"{clean_output}\n[Image attached to conversation context.]".strip()
+        for err in oversize_errors:
+            clean_output = f"{clean_output}\n\n{err}".strip()
         if audio_matches:
             clean_output = f"{clean_output}\n[Audio attached to conversation context.]".strip()
         formatted_output = self._format_output(exit_code, clean_output, cmd_type)

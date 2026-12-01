@@ -11,7 +11,7 @@ from PIL import Image
 
 from bash_agent import config
 from bash_agent import llm
-from bash_agent.config import MAX_PIXELS
+from bash_agent.config import MAX_PIXELS, MAX_IMAGE_BYTES
 
 # Constants
 MODEL_ID = "google/gemma-4-31b-it"
@@ -54,6 +54,22 @@ def main():
 
     # Encode image
     base64_image = encode_image(args.image)
+
+    # Enforce the byte-size cap on the encoded payload. The agent harness also
+    # enforces this at attach time, but failing here gives a clearer, earlier
+    # signal the model can act on (resize / recompress) before emitting a huge
+    # payload fence.
+    encoded_bytes = (len(base64_image) // 4) * 3
+    if encoded_bytes > MAX_IMAGE_BYTES:
+        print(
+            f"Error: Encoded image is too large ({encoded_bytes:,} bytes > "
+            f"{MAX_IMAGE_BYTES:,} bytes = {MAX_IMAGE_BYTES / (1024 * 1024):.0f} MiB limit). "
+            "Downscale and/or recompress the image before attaching it "
+            "(e.g. PIL: img.thumbnail((1024, 1024)) then img.save(out, "
+            "format=\"PNG\", optimize=True), or save as JPEG with a lower quality=).",
+            file=sys.stderr,
+        )
+        sys.exit(1)
 
     # --- MULTIMODAL SANDBOX MODE ---
     # When executed inside the agent sandbox, BASH_AGENT_MULTIMODAL is a
