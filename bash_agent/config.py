@@ -120,7 +120,7 @@ MODEL_PROVIDERS = {
     "deepseek/deepseek-v4-flash-0731": ["fireworks","deepseek"],
     "deepseek/deepseek-v4-flash-vision-exp": ["fireworks"],
     "deepseek/deepseek-v4.1-flash": ["deepseek","fireworks","novita"],
-    "deepseek/deepseek-v4.1-flash-1017": ["deepinfra/fp8"],
+    "deepseek/deepseek-v4.1-flash-1017": ["sail-research/fp4/us","deepinfra/fp8/flex", "fireworks/flex"],
     "xiaomi/mimo-v2.6-flash": ["deepinfra"], #"cohere","xiaomi"],
     "moonshotai/kimi-k3": ["inference-net"],
 }
