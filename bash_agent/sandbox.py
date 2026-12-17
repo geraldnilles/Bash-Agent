@@ -89,6 +89,8 @@ class Sandbox:
             "--ro-bind", "/", "/",
             "--proc", "/proc",
             "--dev", "/dev",
+            "--dev-bind-try", "/dev/usbtmc0", "/dev/usbtmc0",
+            "--dev-bind-try", "/dev/ttyUSB0", "/dev/ttyUSB0",
             "--tmpfs", "/tmp",
             "--tmpfs", "/var/tmp",
             "--unshare-pid",

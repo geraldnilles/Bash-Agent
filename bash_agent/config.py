@@ -25,7 +25,7 @@ OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
 #DEFAULT_MODEL = "xiaomi/mimo-v2.5"
 
 #DEFAULT_MODEL = "xiaomi/mimo-v2.5-pro"
-DEFAULT_MODEL = "deepseek/deepseek-v4.1-flash-1017"
+DEFAULT_MODEL = "deepseek/deepseek-v4.1-flash-1214"
 
 # Audio-enabled default model. Selected when the --audio CLI flag is passed,
 # overriding DEFAULT_MODEL (but still below an explicit --model / config.json /
@@ -120,7 +120,8 @@ MODEL_PROVIDERS = {
     "deepseek/deepseek-v4-flash-0731": ["fireworks","deepseek"],
     "deepseek/deepseek-v4-flash-vision-exp": ["fireworks"],
     "deepseek/deepseek-v4.1-flash": ["deepseek","fireworks","novita"],
-    "deepseek/deepseek-v4.1-flash-1017": ["sail-research/fp4/us","deepinfra/fp8/flex", "fireworks/flex"],
+    "deepseek/deepseek-v4.1-flash-1017": ["deepinfra/fp8/flex", "fireworks/flex"],
+    "deepseek/deepseek-v4.1-flash-1214": ["sail-research/fp4/us","fireworks/spot", "deepinfra/fp8"],
     "xiaomi/mimo-v2.6-flash": ["deepinfra"], #"cohere","xiaomi"],
     "moonshotai/kimi-k3": ["inference-net"],
 }
