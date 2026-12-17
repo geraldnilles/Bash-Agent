@@ -71,6 +71,18 @@ BASH_TIMEOUT = 60 # seconds
 # directive. Values above this are clamped down (with an advisory note).
 MAX_COMMAND_TIMEOUT = 600
 
+# Host device nodes exposed (via --dev-bind-try) to SUBAGENTS and STANDALONE
+# agents so they can drive the serial / test measurement hardware. Device
+# access is WRITE access to the hardware, so it is granted on the same
+# role basis as project-tree write access: an ORCHESTRATOR never receives it
+# (see Sandbox._device_args) and must delegate device I/O to a subagent.
+# --dev-bind-try ignores entries whose node does not currently exist, so the
+# list is safe on hosts without the hardware attached.
+SANDBOX_DEVICES = [
+    "/dev/usbtmc0",   # USB-TMC test/measurement device (e.g. oscilloscope)
+    "/dev/ttyUSB0",   # USB serial adapter
+]
+
 # Session Budget
 # Fallback session cost limit (USD) for a standalone / subagent session that
 # did not receive an explicit budget. A top-level ORCHESTRATOR gets the larger

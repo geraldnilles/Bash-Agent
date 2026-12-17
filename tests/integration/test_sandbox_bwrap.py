@@ -20,7 +20,13 @@ prove the isolation guarantees AGENTS.md promises:
   * ORCHESTRATOR isolation: commands run (exit 0) at all, the whole project
     tree is READABLE (so `search`/`cat`/`ls` work), the scratch dir is the
     ONLY writable location (project-tree and /etc writes are refused), and
-    python works. (Regression for the old isolation bug: masking the home tree
+    python works.
+  * DEVICE isolation: hardware device nodes (/dev/usbtmc0, /dev/ttyUSB0) are
+    granted via --dev-bind-try to subagents / standalone agents only (they
+    need the serial / test-measurement hardware). An ORCHESTRATOR gets NO
+    device binds: the nodes are absent inside its sandbox because --dev mounts
+    a private /dev and the devices are never bound in. Device access is write
+    access to hardware, so it follows the same role split as project writes. (Regression for the old isolation bug: masking the home tree
     wholesale also hid .bash_agent_tmp itself, so EVERY orchestrator command
     returned empty output. The orchestrator now shares the read-only root bind
     with every other role and differs only in its writable path.)
@@ -40,6 +46,7 @@ import subprocess
 import unittest
 
 from bash_agent.sandbox import Sandbox
+from bash_agent.config import SANDBOX_DEVICES
 
 from tests.helpers.fakes import chdir_repo_tmp, bwrap_available
 
@@ -286,6 +293,81 @@ class TestOrchestratorVisionAvailability(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("PKG_RO_OK", out)
         self.assertIn("VENV_RO_OK", out)
+
+
+@unittest.skipUnless(bwrap_available(), "bwrap unavailable")
+class TestDeviceAccessIsolation(unittest.TestCase):
+    """T-30d — hardware device bindings follow the role split.
+
+    Subagents / standalone agents receive ``--dev-bind-try`` for every entry in
+    ``config.SANDBOX_DEVICES`` (serial + test-measurement hardware). An
+    ORCHESTRATOR must NOT: ``_device_args()`` returns ``[]`` and, because
+    ``_bwrap_common()`` mounts a private ``--dev``, the nodes simply do not
+    exist inside the orchestrator's sandbox.
+    """
+
+    def setUp(self):
+        self._orig = os.getcwd()
+        self.repo_root = os.path.abspath(
+            os.path.join(os.path.dirname(__file__), "..", "..")
+        )
+        os.chdir(self.repo_root)
+        self.devices = list(SANDBOX_DEVICES)
+
+    def tearDown(self):
+        os.chdir(self._orig)
+
+    def test_devices_list_is_non_empty(self):
+        # Guard: the platform is expected to expose at least one device. If the
+        # list is ever intentionally emptied, drop this assertion.
+        self.assertTrue(self.devices, "SANDBOX_DEVICES unexpectedly empty")
+
+    def test_orchestrator_device_args_empty(self):
+        sb = Sandbox("unused", uuid="orch-dev", is_orchestrator=True)
+        self.assertEqual(sb._device_args(), [])
+        # And the device binds are absent from the common argv too.
+        common = " ".join(sb._bwrap_common())
+        for dev in self.devices:
+            self.assertNotIn(dev, common)
+
+    def test_subagent_device_args_present(self):
+        sb = Sandbox("unused", uuid="sub-dev", is_orchestrator=False)
+        args = sb._device_args()
+        for dev in self.devices:
+            self.assertIn("--dev-bind-try", args)
+            self.assertIn(dev, args)
+
+    def test_orchestrator_cannot_see_or_write_devices(self):
+        # Inside an orchestrator sandbox the device nodes must be ABSENT.
+        sb = Sandbox("unused", uuid="orch-dev2", is_orchestrator=True)
+        for dev in self.devices:
+            code, out = sb.execute(
+                f"if [ -e {dev} ]; then echo PRESENT; else echo ABSENT; fi"
+            )
+            self.assertEqual(code, 0, msg=f"probe failed: {out!r}")
+            self.assertIn("ABSENT", out, msg=f"{dev} leaked into orchestrator")
+
+    def test_subagent_device_binds_are_rw_not_ro(self):
+        # For a subagent a present device is bound rw (a --ro-bind would force
+        # nodev and fail EVERY open with EACCES). Only assert on devices that
+        # actually exist on this host; skip otherwise.
+        sb = Sandbox("unused", uuid="sub-dev2", is_orchestrator=False)
+        present = [d for d in self.devices if os.path.exists(d)]
+        if not present:
+            self.skipTest("no hardware device present on this host")
+        dev = present[0]
+        # mountinfo shows BOTH the inherited ``--ro-bind /`` mount for the node
+        # (``ro,...,nodev``) AND the later ``--dev-bind-try`` override stacked on
+        # top of it. The EFFECTIVE mount is the LAST matching entry, so assert on
+        # that one: it must be rw and NOT nodev (a read-only bind would force
+        # nodev, making every open() fail with EACCES).
+        code, out = sb.execute(
+            f"grep -F ' {dev} ' /proc/self/mountinfo | tail -1"
+        )
+        self.assertEqual(code, 0, msg=f"device not mounted: {out!r}")
+        last = out.strip()
+        self.assertIn(" rw,", last, msg=f"effective device mount is not rw: {last!r}")
+        self.assertNotIn("nodev", last, msg=f"device mounted nodev (unusable): {last!r}")
 
 
 if __name__ == "__main__":

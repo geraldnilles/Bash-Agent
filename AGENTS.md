@@ -607,7 +607,7 @@ overrides the orchestrator's model (alias of `--model` in orchestrator mode);
 - Warmup runs for **every role** (including orchestrators) — the orchestrator sandbox reads the whole root, so its warmup listings are meaningful.
 - Subagents **never** `sys.exit`; they raise `SubagentExit`.
 - Subagent history is isolated in `history_subagent_<uuid8>.json`.
-- Orchestrator isolation = **read the whole host root, write ONLY `.bash_agent_tmp/`**. Every role shares `_bwrap_common()`'s `--ro-bind / /`; `_role_args()` binds just the approved write path back in rw (project root for subagents/direct mode, `.bash_agent_tmp/` for the orchestrator). This lets the orchestrator `cat`/`ls`/`grep` the repo and run `search` while still being unable to modify anything outside its scratch dir, so code edits are delegated to subagents. The venv's `bin/` is prepended to `PATH` (resolved from the package location) so `vision`/`search`/imports work for any launch cwd.
+- Orchestrator isolation = **read the whole host root, write ONLY `.bash_agent_tmp/`**. Every role shares `_bwrap_common()`'s `--ro-bind / /`; `_role_args()` binds just the approved write path back in rw (project root for subagents/direct mode, `.bash_agent_tmp/` for the orchestrator). This lets the orchestrator `cat`/`ls`/`grep` the repo and run `search` while still being unable to modify anything outside its scratch dir, so code edits are delegated to subagents. The venv's `bin/` is prepended to `PATH` (resolved from the package location) so `vision`/`search`/imports work for any launch cwd. Hardware devices (`config.SANDBOX_DEVICES`: `/dev/usbtmc0`, `/dev/ttyUSB0`) are bound with `--dev-bind-try` **only for subagents / direct (standalone) agents** — device access is write access to hardware, so it follows the same role split as project writes; an orchestrator gets NO device binds (`Sandbox._device_args()` returns `[]`) and must delegate device I/O to a subagent. bwrap cannot expose a char device read-only (`--ro-bind`/`--remount-ro` force `nodev`, making every open fail EACCES), so for the orchestrator the nodes are simply absent inside the private `/dev`.
 
 ---
 
@@ -684,6 +684,13 @@ Agent.run() loop
   `.bash_agent_tmp/` for the orchestrator. Nothing outside the approved path is
   ever writable; an orchestrator's repo writes fail with "Read-only file
   system".
+- `--dev-bind-try {SANDBOX_DEVICES}` exposes host device nodes (`/dev/usbtmc0`,
+  `/dev/ttyUSB0`) for **subagents / direct standalone agents only** (via
+  `Sandbox._device_args()`); an **orchestrator** gets no device binds, so the
+  nodes are absent in its private `--dev` and it cannot drive the hardware.
+  `--dev-bind-try` ignores missing nodes, so hosts without the hardware are
+  unaffected. (bwrap cannot bind a char device read-only: `--ro-bind` and
+  `--remount-ro` add `nodev`, which blocks every open with EACCES.)
 - `--tmpfs /tmp` + `--tmpfs /var/tmp`: throwaway, isolated temp filesystems
 - `--chdir` is the project root for every role
 - writable `--bind` paths: dynamically expanded via `request-write` — which orchestrators are forbidden from using

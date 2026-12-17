@@ -17,6 +17,10 @@ container:
   scratch directory.
 * A private ``/proc``, ``/dev`` and throwaway ``/tmp`` / ``/var/tmp`` keep
   the workload from observing or mutating host state.
+* Hardware device nodes (``config.SANDBOX_DEVICES``) are bound in with
+  ``--dev-bind-try`` for subagents / standalone agents only; an orchestrator
+  gets NO device binds (device access is write access to hardware, so it
+  follows the same role split as project writes).
 * ``--unshare-pid --unshare-ipc --unshare-uts --unshare-cgroup-try`` give
   the workload its own namespaces.
 
@@ -30,7 +34,7 @@ required.
 import os
 import subprocess
 import tempfile
-from bash_agent.config import BASH_TIMEOUT
+from bash_agent.config import BASH_TIMEOUT, SANDBOX_DEVICES
 
 
 # Resolve the project root from the PACKAGE LOCATION rather than the launch
@@ -89,8 +93,6 @@ class Sandbox:
             "--ro-bind", "/", "/",
             "--proc", "/proc",
             "--dev", "/dev",
-            "--dev-bind-try", "/dev/usbtmc0", "/dev/usbtmc0",
-            "--dev-bind-try", "/dev/ttyUSB0", "/dev/ttyUSB0",
             "--tmpfs", "/tmp",
             "--tmpfs", "/var/tmp",
             "--unshare-pid",
@@ -99,6 +101,32 @@ class Sandbox:
             "--unshare-cgroup-try",
             "--die-with-parent",
         ]
+
+    def _device_args(self) -> list:
+        """Hardware device binds for the current role.
+
+        ``--dev-bind-try`` grants genuine READ/WRITE device access, which is
+        equivalent to (and in practice more dangerous than) write access to the
+        project tree. It is therefore granted on the SAME role basis as
+        ``_role_args()``: subagents and standalone agents may drive the serial
+        and test-measurement hardware, while an ORCHESTRATOR gets NOTHING and
+        must delegate device I/O to a subagent.
+
+        bubblewrap cannot expose a character device read-only (both
+        ``--ro-bind`` and ``--remount-ro`` force ``nodev``, which makes every
+        ``open()`` fail with EACCES), so for the orchestrator the devices are
+        simply absent -- they are masked by the private ``--dev`` mount and
+        never bound in.
+
+        ``--dev-bind-try`` silently ignores nodes that are not present, so this
+        is harmless on hosts without the hardware attached.
+        """
+        if self.is_orchestrator:
+            return []
+        args = []
+        for dev in SANDBOX_DEVICES:
+            args += ["--dev-bind-try", dev, dev]
+        return args
 
     def _role_args(self, with_venv: bool = False) -> list:
         """Filesystem-isolation argv that depends on the agent's role.
@@ -178,6 +206,7 @@ class Sandbox:
 
         cmd = [
             *self._bwrap_common(),
+            *self._device_args(),
             *self._role_args(),
             # Environment: bwrap inherits the parent env by default, so we only
             # (re)set the variables the previous implementation forwarded.
@@ -236,6 +265,7 @@ class Sandbox:
 
         cmd = [
             *self._bwrap_common(),
+            *self._device_args(),
             *self._role_args(with_venv=True),
             # bwrap inherits the parent env; set exactly the variables the
             # previous implementation forwarded for the python path.
