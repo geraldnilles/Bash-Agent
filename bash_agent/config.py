@@ -81,6 +81,7 @@ MAX_COMMAND_TIMEOUT = 600
 SANDBOX_DEVICES = [
     "/dev/usbtmc0",   # USB-TMC test/measurement device (e.g. oscilloscope)
     "/dev/ttyUSB0",   # USB serial adapter
+    "/dev/ttyACM0",   # USB serial adapter
 ]
 
 # Session Budget
